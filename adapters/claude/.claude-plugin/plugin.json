@@ -1,0 +1,5 @@
+{
+  "name": "agent-router",
+  "version": "2.0.0",
+  "description": "Ultra-thin multi-client default router synced across AGY, Claude Code, and Codex CLI."
+}

@@ -1,39 +1,24 @@
 {
   "name": "agent-router-cc",
-  "version": "0.16.0",
-  "description": "Claude Code plugin + CLI for writing code with discipline: design before code, an adversarial review after it, and codex as an optional second writer. The main session writes, reviews and verifies.",
+  "version": "2.0.0",
+  "description": "Ultra-thin multi-client default router for AGY, Claude Code, and Codex CLI: shared state, live statusLine, two-level interactive TUI, one-sentence Hook injection, and local CLI delegation.",
   "type": "module",
   "bin": {
-    "router": "dist/router.js"
+    "agent-router": "./bin/agent-router.mjs"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=20"
   },
   "files": [
-    "dist/",
-    "docs/",
-    ".claude-plugin/",
-    "commands/",
-    "skills/",
-    "references/",
-    "agents/"
+    "bin/",
+    "src/",
+    "adapters/",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
   ],
   "scripts": {
-    "build": "node scripts/build.mjs",
-    "test": "node --test \"test/**/*.test.ts\"",
-    "typecheck": "tsc --noEmit",
-    "check:deps": "node scripts/check-deps.mjs",
-    "check": "npm run typecheck && npm run check:deps && npm run test"
-  },
-  "dependencies": {
-    "js-yaml": "5.4.1",
-    "tree-sitter-wasms": "^0.1.13",
-    "web-tree-sitter": "^0.25.3"
-  },
-  "devDependencies": {
-    "@types/node": "26.4.0",
-    "esbuild": "0.28.2",
-    "typescript": "7.0.2"
+    "test": "node --test tests/*.test.mjs"
   },
   "license": "Apache-2.0",
   "author": "The agent-router-cc Authors",
@@ -46,13 +31,12 @@
     "url": "https://github.com/MisterRaindrop/agent-router-cc/issues"
   },
   "keywords": [
+    "agent-router",
+    "agy",
+    "antigravity",
     "claude-code",
-    "claude-code-plugin",
-    "llm-orchestration",
-    "ai-agents",
-    "code-review",
-    "token-optimization",
     "codex",
-    "git-worktree"
+    "statusline",
+    "hooks"
   ]
 }

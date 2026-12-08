@@ -1,0 +1,11 @@
+{
+  "agent-router": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "agent-router hook agy",
+        "timeout": 10
+      }
+    ]
+  }
+}
