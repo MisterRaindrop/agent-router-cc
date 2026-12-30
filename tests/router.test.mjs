@@ -4,6 +4,10 @@ import { createDefaultState } from "../src/state.mjs";
 import { evaluateRoute, parseRouteCommand } from "../src/router.mjs";
 import { formatStatusLine } from "../src/statusline.mjs";
 
+// Run as a top-level host even when npm test runs inside a delegated agent.
+// The nested routing test supplies its own depth explicitly.
+delete process.env.AGENT_ROUTER_DEPTH;
+
 const MOCK_CATALOG = {
   codex: {
     source: "codex-cache",

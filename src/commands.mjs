@@ -612,7 +612,7 @@ export function executeRouteCommand(
 }
 
 // ---------------------------------------------------------------------------
-// Interactive surfaces: zero-model control panel and the single-round picker
+// Interactive surfaces: zero-model control panel and the two-round picker
 // ---------------------------------------------------------------------------
 
 export function buildControlPanel(state, { sessionId = null, cwd = process.cwd(), env = process.env, catalog = null } = {}) {
@@ -665,27 +665,22 @@ export function buildPickInstruction(
   if (!sid) throw missingSessionError("route");
   const sidArg = formatShellArg(sid);
   const eff = resolveEffectiveConfig(state, { sessionId: sid, cwd });
-  const hasSessionOverride = Boolean(
-    state.conversations?.[sid]?.mode ||
-      state.conversations?.[sid]?.policy ||
-      state.conversations?.[sid]?.codex ||
-      state.conversations?.[sid]?.claude
-  );
+  const hasSessionOverride = Boolean(getSessionOverride(state, sid));
   const md = { markdown: false, catalog: live };
   const tool = host === "claude" ? "AskUserQuestion" : "ask_question";
   const multi = host === "claude" ? "multiSelect: true" : "is_multi_select: true";
   const single = host === "claude" ? "multiSelect: false" : "is_multi_select: false";
-  const runNote = host === "claude" ? "（用 Bash 工具）" : "（run_command，BypassSandbox: true）";
+  const runNote = host === "claude" ? "用 Bash 工具" : "run_command，BypassSandbox: true";
   const q = (s) => `\`${s}\``;
+  const useSession = (mode) => q(`agent-router use ${mode} --session ${sidArg}`);
+  const useGlobal = (mode) => q(`AGENT_ROUTER_SESSION_ID=${sidArg} agent-router use ${mode} --global`);
 
-  const q2Options = [
-    q("(Recommended) 直接用当前参数（仅当前会话）"),
-    q("调整模型 / 思考深度 / Fast / 触发策略（仅当前会话）"),
-    q("设为全局默认"),
-  ];
-  if (hasSessionOverride) {
-    q2Options.push(q("恢复跟随全局 (inherit)"));
-  }
+  const directSession = "直接用当前参数（仅当前会话）";
+  const tune = "调整模型 / 思考深度 / Fast / 触发策略";
+  const directGlobal = "直接用当前参数（设为全局默认）";
+  const inherit = "恢复跟随全局 (inherit)";
+  const q2Options = [q(`(Recommended) ${directSession}`), q(tune), q(directGlobal)];
+  if (hasSessionOverride) q2Options.push(q(inherit));
 
   const codexList = getSelectableModels("codex", state, live).map((m) =>
     formatPickerModelOption("codex", m, live)
@@ -705,19 +700,24 @@ export function buildPickInstruction(
 
   return [
     `[agent-router picker] 当前会话 ID：${sid}｜当前会话生效：${describeRoute(eff, md)}（${SOURCE_LABEL[eff.scope]}）｜全局默认：${describeGlobal(state, md)}`,
-    `严格按方式 2 执行（不要读文件、不要 ls、不要查 --help）：`,
+    `不要读文件、不要 ls、不要查 --help。全程只运行 1 条命令（${runNote}），用一行复述结果并结束。`,
     `第 1 次 ${tool} 只放 2 张卡：`,
     `- Q1「启用哪些目标端？」(${multi})：${q(`Codex (${fullBadge(eff.codex, { target: "codex", catalog: live })})`)}、${q(`Claude (${fullBadge(eff.claude, { target: "claude", catalog: live })})`)}、${q("Off (关闭路由)")}。禁止写死组合项。`,
     `- Q2「生效方式」(${single})：${q2Options.join("、")}。`,
-    `第 1 次作答后：`,
-    `- 选「恢复跟随全局」→ 直接运行 \`agent-router inherit --session ${sidArg}\` 并结束。`,
-    `- 由 Q1 得 mode：勾了 Off 或全不勾 → off；只勾 Codex → codex；只勾 Claude → claude；全勾 → codex+claude。`,
-    `- 若 mode 为 off，或 Q2 选「直接用当前参数」→ 不再弹第 2 次，直接运行 \`agent-router use <mode> --session ${sidArg}\`（${runNote}）并一行复述结果结束。`,
-    `- 若 Q2 选「设为全局默认」→ 不再弹第 2 次，直接运行 \`AGENT_ROUTER_SESSION_ID=${sidArg} agent-router use <mode> --global\`（${runNote}）并一行复述结果结束。`,
-    `- 仅当 Q2 选「调整模型 / 思考深度 / Fast / 触发策略」且 mode ≠ off 时，再调用 1 次 ${tool}，只为 Q1 勾选的端出卡，并附带「触发策略」卡：`,
+    `第 1 次作答后按顺序处理，直接运行命令的分支不再弹第 2 次。`,
+    ...(hasSessionOverride ? [`- 若 Q2 选「${inherit}」→ 直接运行 \`agent-router inherit --session ${sidArg}\` 并结束。`] : []),
+    `- 由 Q1 确定 mode。勾了 Off 或全不勾 → off。否则只勾 Codex → codex，只勾 Claude → claude，两端都勾 → codex+claude。`,
+    `- 若 mode 为 off，Q2 选「${directGlobal}」时运行 ${useGlobal("off")}，否则运行 ${useSession("off")}。执行后结束。`,
+    `- 若 mode ≠ off 且 Q2 选「${directSession}」→ 直接运行 ${useSession("<mode>")}。`,
+    `- 若 mode ≠ off 且 Q2 选「${directGlobal}」→ 直接运行 ${useGlobal("<mode>")}。`,
+    `- 仅当 Q2 选「${tune}」且 mode ≠ off 时，再调用 1 次 ${tool}，按以下顺序出卡，只为 Q1 勾选的端展示参数。`,
     `  * 触发策略（${single}）：${policyOpts}。`,
-    `  * 勾了 Codex 时含：Codex 模型（当前 ${codexCurrentModel} 排第一带 Recommended，候选：${codexList.join(" / ")}，自带 Other；选 auto 时传 \`--codex-model auto\`）、Codex 思考深度（当前 ${eff.codex.effort} 排第一，候选：${codexEfforts.join(" / ")}）、Codex Fast（当前 ${eff.codex.fast ? "on" : "off"} 排第一，候选：off / on）。`,
-    `  * 勾了 Claude 时含：Claude 模型（当前 ${claudeCurrentModel} 排第一带 Recommended，候选：${claudeList.join(" / ")}，自带 Other；选 auto 时传 \`--claude-model auto\`）、Claude 思考深度（当前 ${eff.claude.effort} 排第一，候选：${claudeEfforts.join(" / ")}）、Claude Fast（当前 ${eff.claude.fast ? "on" : "off"} 排第一，候选：off / on）。`,
-    `  * 作答后只运行 1 条命令：\`agent-router use <mode> --session ${sidArg}\`，且仅追加相对当前值发生变化的字段（\`--exec\` / \`--always\`、\`--codex-model/--codex-effort/--codex-fast\`、\`--claude-model/--claude-effort/--claude-fast\`，未改字段不要传），最后一行复述输出结束。`,
+    `  * 勾了 Codex 时含：Codex 模型（当前 ${codexCurrentModel} 排第一带 Recommended，候选：${codexList.join(" / ")}，自带 Other）、Codex 思考深度（当前 ${eff.codex.effort} 排第一，候选：${codexEfforts.join(" / ")}）、Codex Fast（当前 ${eff.codex.fast ? "on" : "off"} 排第一，候选：off / on）。`,
+    `  * 勾了 Claude 时含：Claude 模型（当前 ${claudeCurrentModel} 排第一带 Recommended，候选：${claudeList.join(" / ")}，自带 Other）、Claude 思考深度（当前 ${eff.claude.effort} 排第一，候选：${claudeEfforts.join(" / ")}）、Claude Fast（当前 ${eff.claude.fast ? "on" : "off"} 排第一，候选：off / on）。`,
+    `  * 最后一张「生效范围」（${single}）：${q("(Recommended) 仅当前会话")}、${q("设为全局默认")}。`,
+    `第 2 次作答后按「生效范围」只运行 1 条命令。`,
+    `- 「仅当前会话」→ ${useSession("<mode>")}，仅追加相对当前生效值发生变化的策略或参数，未改字段不要传，保留原有继承关系。`,
+    `- 「设为全局默认」→ ${useGlobal("<mode>")}，必须追加本次确认的触发策略（\`--exec\` / \`--always\` 二选一）和已勾选端的完整参数，即使与当前会话生效值相同也要传。`,
+    `只传已勾选端的参数。Codex 用 \`--codex-model\`、\`--codex-effort\`、\`--codex-fast\`，Claude 用 \`--claude-model\`、\`--claude-effort\`、\`--claude-fast\`。模型选 auto 时传 \`auto\`，Fast 传 \`on\` 或 \`off\`。`,
   ].join("\n");
 }

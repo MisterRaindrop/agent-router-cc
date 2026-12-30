@@ -9,6 +9,7 @@ import { handleAgyHook, handleClaudeHook, handleCodexHook, runHook } from "../sr
 function makeEnv() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-router-hook-"));
   const env = { ...process.env, HOME: dir, AGENT_ROUTER_HOME: dir, AGENT_ROUTER_NO_AUTO_UPDATE: "1" };
+  delete env.AGENT_ROUTER_DEPTH;
   delete env.CODEX_HOME;
   delete env.CLAUDE_CONFIG_DIR;
   // Seed deterministic upstream caches inside the sandbox home so hook tests
@@ -163,12 +164,40 @@ test("AGY bare /agent-router:route opens Option 2 interactive picker directly fr
     assert.match(msg, /第 1 次 ask_question 只放 2 张卡/);
     assert.match(msg, /Q1「启用哪些目标端？」\(is_multi_select: true\)/);
     assert.match(msg, /Codex \(auto→gpt-6\.3-astra · xhigh · fast\)/);
-    assert.match(msg, /Q2「生效方式」.*直接用当前参数（仅当前会话）.*调整模型 \/ 思考深度 \/ Fast \/ 触发策略.*设为全局默认/);
-    assert.match(msg, /触发策略.*exec.*always/);
+    const q2 = msg.split("\n").find((line) => line.includes("Q2「生效方式」"));
+    assert.match(q2, /is_multi_select: false/);
+    assert.deepEqual([...q2.matchAll(/`([^`]+)`/g)].map((match) => match[1]), [
+      "(Recommended) 直接用当前参数（仅当前会话）",
+      "调整模型 / 思考深度 / Fast / 触发策略",
+      "直接用当前参数（设为全局默认）",
+    ]);
+    assert.doesNotMatch(msg, /（（/);
+    assert.match(msg, /（run_command，BypassSandbox: true）/);
     assert.doesNotMatch(msg, /Codex \+ Claude/);
-    assert.match(msg, /--session conv-wiz/);
-    assert.match(msg, /AGENT_ROUTER_SESSION_ID=conv-wiz agent-router use <mode> --global/);
     assert.doesNotMatch(msg, /<id>|<conversationId>/);
+
+    const [questions, apply] = msg.split("第 2 次作答后");
+    assert.match(questions, /mode 为 off.*直接用当前参数（设为全局默认）.*AGENT_ROUTER_SESSION_ID=conv-wiz agent-router use off --global.*否则.*agent-router use off --session conv-wiz/);
+    assert.match(questions, /直接用当前参数（仅当前会话）.*agent-router use <mode> --session conv-wiz/);
+    assert.match(questions, /直接用当前参数（设为全局默认）.*AGENT_ROUTER_SESSION_ID=conv-wiz agent-router use <mode> --global/);
+    assert.match(questions, /仅当.*调整模型 \/ 思考深度 \/ Fast \/ 触发策略.*mode ≠ off.*再调用 1 次 ask_question/);
+
+    const groups = questions.split("\n").filter((line) => line.startsWith("  * "));
+    assert.equal(groups.length, 4);
+    assert.match(groups[0], /触发策略.*exec.*always/);
+    assert.match(groups[1], /Codex 模型.*Codex 思考深度.*Codex Fast/);
+    assert.match(groups[2], /Claude 模型.*Claude 思考深度.*Claude Fast/);
+    assert.match(groups[3], /「生效范围」（is_multi_select: false）.*`\(Recommended\) 仅当前会话`、`设为全局默认`/);
+
+    assert.match(apply, /只运行 1 条命令/);
+    assert.match(apply, /「仅当前会话」.*agent-router use <mode> --session conv-wiz.*仅追加.*当前生效值.*未改字段不要传/);
+    assert.match(apply, /「设为全局默认」.*AGENT_ROUTER_SESSION_ID=conv-wiz agent-router use <mode> --global.*--exec.*--always.*已勾选.*完整参数/);
+    for (const target of ["codex", "claude"]) {
+      for (const field of ["model", "effort", "fast"]) {
+        assert.ok(apply.includes(`--${target}-${field}`));
+      }
+    }
+    assert.match(apply, /选 auto 时传 `auto`/);
 
     // Second invocation of the same turn does nothing
     const again = handleAgyHook(
@@ -370,6 +399,9 @@ test("Claude hook injects the real session_id for /route and executes direct com
     assert.notEqual(picker, "");
     assert.match(picker, /第 1 次 AskUserQuestion 只放 2 张卡/);
     assert.match(picker, /multiSelect: true/);
+    assert.match(picker, /「生效范围」（multiSelect: false）.*\(Recommended\) 仅当前会话.*设为全局默认/);
+    assert.match(picker, /（用 Bash 工具）/);
+    assert.doesNotMatch(picker, /（（|Q2「生效方式」.*inherit/);
     assert.match(picker, /--session cl-1/);
     assert.match(picker, /gpt-6\.3-astra/);
     assert.match(picker, /gpt-6\.2-astra/);
@@ -392,6 +424,12 @@ test("Claude hook injects the real session_id for /route and executes direct com
     );
     assert.match(setFast, /Codex 参数 → `auto→gpt-6\.3-astra · xhigh · fast`/);
     assert.deepEqual(loadState({ env }).conversations["cl-1"].codex, { fast: true });
+
+    const withOverride = handleClaudeHook({ prompt: "/route", session_id: "cl-1", cwd: dir }, { env });
+    assert.match(withOverride, /Q2「生效方式」.*直接用当前参数（设为全局默认）.*恢复跟随全局 \(inherit\)/);
+    assert.match(withOverride, /恢复跟随全局.*agent-router inherit --session cl-1/);
+    assert.match(withOverride, /Codex Fast（当前 on/);
+    assert.match(withOverride, /「设为全局默认」.*AGENT_ROUTER_SESSION_ID=cl-1 agent-router use <mode> --global.*即使.*相同也要传/);
 
     const off = handleClaudeHook({ prompt: "/route off", session_id: "cl-1", cwd: dir }, { env });
     assert.match(off, /\*\*OFF\*\*/);

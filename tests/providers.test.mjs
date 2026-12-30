@@ -237,6 +237,7 @@ test("parseCodexJsonl and parseClaudeJson extract session IDs and final text", (
 test("codex app-server auto-accepts Computer Use mcpServer/elicitation/request and resumes threads", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-router-prov-"));
   const env = { ...process.env, AGENT_ROUTER_HOME: dir };
+  delete env.AGENT_ROUTER_DEPTH;
   const calls = [];
   try {
     assert.deepEqual(

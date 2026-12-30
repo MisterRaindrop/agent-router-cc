@@ -223,10 +223,20 @@ test("CLI sync and update --auto/--interval manage live catalogs and auto-update
     assert.match(disableRes.stdout, /关闭.*12 小时/);
     const st = loadState({ env });
     assert.deepEqual(st.autoUpdate, { enabled: false, intervalHours: 12 });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 
+test("CLI --version and Claude plugin version match package.json", async () => {
+  const { dir, env } = makeEnv();
+  try {
+    const { version } = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+    const plugin = JSON.parse(fs.readFileSync(new URL("../adapters/claude/.claude-plugin/plugin.json", import.meta.url), "utf8"));
     const verRes = await runCli(["--version"], { env });
     assert.equal(verRes.code, 0);
-    assert.equal(verRes.stdout.trim(), "2.1.0");
+    assert.equal(verRes.stdout.trim(), version);
+    assert.equal(plugin.version, version);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
