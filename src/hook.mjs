@@ -153,13 +153,13 @@ export function handleAgyHook(payload = {}, { env = process.env } = {}) {
     return {};
   }
 
-  const routeCmd = parseRouteCommand(lastUserInput);
+  const routeCmd = parseRouteCommand(lastUserInput, { env });
   if (routeCmd) {
     // Bare /route (and /route pick): open Option 2 interactive picker directly.
     if (routeCmd.kind === "help" || routeCmd.kind === "pick") {
       const state = loadState({ env });
       try {
-        return agyInject(buildPickInstruction(state, { sessionId: conversationId, cwd, host: "agy" }));
+        return agyInject(buildPickInstruction(state, { sessionId: conversationId, cwd, host: "agy", env }));
       } catch (err) {
         return agyMarkdownTerminate(`⚠ ${err.message}`);
       }
@@ -210,13 +210,13 @@ export function handleClaudeHook(payload = {}, { env = process.env } = {}) {
   // Route control commands: never return empty, or the model would have to
   // guess the session id. Bare/pick get live context; the rest is executed
   // here and the model only relays the receipt.
-  const routeCmd = parseRouteCommand(prompt);
+  const routeCmd = parseRouteCommand(prompt, { env });
   if (routeCmd) {
     const sidNote = sessionId ? `session_id=${sessionId}` : "session_id 未知";
     const state = loadState({ env });
     if (routeCmd.kind === "help" || routeCmd.kind === "pick") {
       try {
-        return `${buildPickInstruction(state, { sessionId, cwd, host: "claude" })}\n`;
+        return `${buildPickInstruction(state, { sessionId, cwd, host: "claude", env })}\n`;
       } catch (err) {
         return `[agent-router] 控制命令未执行（${sidNote}）。直接把这条回执告诉用户，不要调用任何工具：⚠ ${err.message}\n`;
       }
@@ -259,11 +259,11 @@ export function handleCodexHook(payload = {}, { env = process.env, updateTitle =
 
   const state = loadState({ env });
   if (updateTitle) {
-    writeOscTitle(state, { cwd, sessionId });
+    writeOscTitle(state, { cwd, sessionId, env });
   }
 
   if (eventName === "SessionStart") {
-    return `${formatStatusLine(state, { host: "codex", cwd, sessionId, color: false })}\n`;
+    return `${formatStatusLine(state, { host: "codex", cwd, sessionId, color: false, env })}\n`;
   }
 
   if (!prompt.trim()) {

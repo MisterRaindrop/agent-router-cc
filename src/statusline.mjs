@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import { stripVTControlCharacters } from "node:util";
+import { discoverCatalog, resolveTargetModel } from "./catalog.mjs";
 import { resolveEffectiveConfig } from "./state.mjs";
 
 const SAFE_STATUS_LINE_WIDTH = 90;
@@ -25,20 +26,35 @@ export function shortClaudeModel(model) {
   return String(model || "").replace(/^claude-/, "");
 }
 
-export function formatBadge(target, cfg) {
-  const model = target === "claude" ? shortClaudeModel(cfg.model) : cfg.model;
+export function formatModelDisplay(
+  target,
+  configuredModel,
+  { catalog = null, env = process.env, short = true } = {}
+) {
+  const live = catalog || discoverCatalog({ env });
+  const info = resolveTargetModel(target, configuredModel, live);
+  const render = (name) => (short && target === "claude" ? shortClaudeModel(name) : name);
+  if (info.isAuto) {
+    return info.resolved ? `auto→${render(info.resolved)}` : "auto";
+  }
+  return render(info.configured);
+}
+
+export function formatBadge(target, cfg, { catalog = null, env = process.env } = {}) {
+  const model = formatModelDisplay(target, cfg.model, { catalog, env, short: true });
   return `${model} · ${cfg.effort}${cfg.fast ? " · fast" : ""}`;
 }
 
-export function formatCompactBadge(target, cfg) {
-  const model = target === "claude" ? shortClaudeModel(cfg.model) : cfg.model;
+export function formatCompactBadge(target, cfg, { catalog = null, env = process.env } = {}) {
+  const model = formatModelDisplay(target, cfg.model, { catalog, env, short: true });
   return `${model}·${cfg.effort}${cfg.fast ? "·fast" : ""}`;
 }
 
 export function formatStatusLine(
   state,
-  { host = null, cwd = process.cwd(), sessionId = null, color = true } = {}
+  { host = null, cwd = process.cwd(), sessionId = null, color = true, env = process.env, catalog = null } = {}
 ) {
+  const live = catalog || discoverCatalog({ env });
   const { mode, policy, scope, codex, claude } = resolveEffectiveConfig(state, { sessionId, cwd });
   const scopeSuffix =
     scope === "workspace"
@@ -58,21 +74,29 @@ export function formatStatusLine(
   if (mode === "codex") {
     const selfNote = host === "codex" ? " (本端)" : "";
     const label = paint(`⚡ Router: Codex${selfNote}`, `${ANSI.bold}${ANSI.cyan}`, color);
-    const badge = paint(` · ${formatBadge("codex", codex)}`, ANSI.cyan, color);
+    const badge = paint(` · ${formatBadge("codex", codex, { catalog: live, env })}`, ANSI.cyan, color);
     return `${label}${badge}${policySuffix}${scopeSuffix}`;
   }
 
   if (mode === "claude") {
     const selfNote = host === "claude" ? " (本端)" : "";
     const label = paint(`⚡ Router: Claude${selfNote}`, `${ANSI.bold}${ANSI.yellow}`, color);
-    const badge = paint(` · ${formatBadge("claude", claude)}`, ANSI.yellow, color);
+    const badge = paint(` · ${formatBadge("claude", claude, { catalog: live, env })}`, ANSI.yellow, color);
     return `${label}${badge}${policySuffix}${scopeSuffix}`;
   }
 
   const label = paint("⚡ Router:", `${ANSI.bold}${ANSI.magenta}`, color);
-  const codexPart = paint(` Codex (${formatCompactBadge("codex", codex)})`, ANSI.cyan, color);
+  const codexPart = paint(
+    ` Codex (${formatCompactBadge("codex", codex, { catalog: live, env })})`,
+    ANSI.cyan,
+    color
+  );
   const plus = paint(" + ", ANSI.magenta, color);
-  const claudePart = paint(`Claude (${formatCompactBadge("claude", claude)})`, ANSI.yellow, color);
+  const claudePart = paint(
+    `Claude (${formatCompactBadge("claude", claude, { catalog: live, env })})`,
+    ANSI.yellow,
+    color
+  );
   return `${label}${codexPart}${plus}${claudePart}${policySuffix}${scopeSuffix}`;
 }
 
@@ -139,8 +163,9 @@ export function runStatusLineWrapper(originalCommand, routerCommand) {
 
 export function formatMarkdownStatus(
   state,
-  { host = null, cwd = process.cwd(), sessionId = null, prefix = "✓" } = {}
+  { host = null, cwd = process.cwd(), sessionId = null, prefix = "✓", env = process.env, catalog = null } = {}
 ) {
+  const live = catalog || discoverCatalog({ env });
   const { mode, scope, codex, claude } = resolveEffectiveConfig(state, { sessionId, cwd });
   const scopeTag =
     scope === "session"
@@ -155,28 +180,34 @@ export function formatMarkdownStatus(
   if (mode === "codex") {
     const selfNote = host === "codex" ? " (本端直出)" : "";
     const fastPart = codex.fast ? " · `fast`" : "";
-    return `${prefix} Router → **Codex**${selfNote} (\`${codex.model}\` · \`${codex.effort}\`${fastPart})${scopeTag}`;
+    const m = formatModelDisplay("codex", codex.model, { catalog: live, env, short: false });
+    return `${prefix} Router → **Codex**${selfNote} (\`${m}\` · \`${codex.effort}\`${fastPart})${scopeTag}`;
   }
   if (mode === "claude") {
     const selfNote = host === "claude" ? " (本端直出)" : "";
     const fastPart = claude.fast ? " · `fast`" : "";
-    return `${prefix} Router → **Claude**${selfNote} (\`${shortClaudeModel(claude.model)}\` · \`${claude.effort}\`${fastPart})${scopeTag}`;
+    const m = formatModelDisplay("claude", claude.model, { catalog: live, env, short: true });
+    return `${prefix} Router → **Claude**${selfNote} (\`${m}\` · \`${claude.effort}\`${fastPart})${scopeTag}`;
   }
-  return `${prefix} Router → **Codex + Claude** (Codex: \`${formatCompactBadge("codex", codex)}\` + Claude: \`${formatCompactBadge("claude", claude)}\`)${scopeTag}`;
+  return `${prefix} Router → **Codex + Claude** (Codex: \`${formatCompactBadge("codex", codex, { catalog: live, env })}\` + Claude: \`${formatCompactBadge("claude", claude, { catalog: live, env })}\`)${scopeTag}`;
 }
 
-export function formatOscTitle(state, { cwd = process.cwd(), sessionId = null } = {}) {
+export function formatOscTitle(
+  state,
+  { cwd = process.cwd(), sessionId = null, env = process.env, catalog = null } = {}
+) {
+  const live = catalog || discoverCatalog({ env });
   const { mode, codex, claude } = resolveEffectiveConfig(state, { sessionId, cwd });
   if (mode === "off") {
     return "\x1b]0;[○ Router: OFF]\x07";
   }
   if (mode === "codex") {
-    return `\x1b]0;[⚡ Codex] ${formatCompactBadge("codex", codex)}\x07`;
+    return `\x1b]0;[⚡ Codex] ${formatCompactBadge("codex", codex, { catalog: live, env })}\x07`;
   }
   if (mode === "claude") {
-    return `\x1b]0;[⚡ Claude] ${formatCompactBadge("claude", claude)}\x07`;
+    return `\x1b]0;[⚡ Claude] ${formatCompactBadge("claude", claude, { catalog: live, env })}\x07`;
   }
-  return `\x1b]0;[⚡ Codex+Claude] ${formatCompactBadge("codex", codex)} + ${formatCompactBadge("claude", claude)}\x07`;
+  return `\x1b]0;[⚡ Codex+Claude] ${formatCompactBadge("codex", codex, { catalog: live, env })} + ${formatCompactBadge("claude", claude, { catalog: live, env })}\x07`;
 }
 
 // Only when we are attached to a real interactive terminal: a hook or a
@@ -184,10 +215,10 @@ export function formatOscTitle(state, { cwd = process.cwd(), sessionId = null } 
 // whatever terminal happens to own /dev/tty.
 export function writeOscTitle(
   state,
-  { cwd = process.cwd(), sessionId = null, stdout = process.stdout, stdin = process.stdin } = {}
+  { cwd = process.cwd(), sessionId = null, stdout = process.stdout, stdin = process.stdin, env = process.env, catalog = null } = {}
 ) {
   if (!stdout?.isTTY || !stdin?.isTTY) return false;
-  const seq = formatOscTitle(state, { cwd, sessionId });
+  const seq = formatOscTitle(state, { cwd, sessionId, env, catalog });
   try {
     const fd = fs.openSync("/dev/tty", "w");
     try {

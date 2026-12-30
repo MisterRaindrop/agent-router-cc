@@ -4,36 +4,57 @@ import { createDefaultState } from "../src/state.mjs";
 import { evaluateRoute, parseRouteCommand } from "../src/router.mjs";
 import { formatStatusLine } from "../src/statusline.mjs";
 
+const MOCK_CATALOG = {
+  codex: {
+    source: "codex-cache",
+    defaultModel: "gpt-6.3-astra",
+    models: ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol"],
+    effortsByModel: {
+      "gpt-6.3-astra": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+    },
+    allEfforts: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+  },
+  claude: {
+    source: "claude-cache",
+    defaultModel: "claude-opus-5-6",
+    models: ["claude-opus-5-6", "claude-fable-5-2", "claude-sonnet-5-6"],
+    effortsByModel: {
+      "claude-opus-5-6": ["low", "medium", "high", "xhigh", "max"],
+    },
+    allEfforts: ["low", "medium", "high", "xhigh", "max"],
+  },
+};
+
 test("mode=off passes through without injection", () => {
-  const state = createDefaultState();
-  const res = evaluateRoute({ state, host: "agy", prompt: "fix tests" });
+  const state = createDefaultState(undefined, { catalog: MOCK_CATALOG });
+  const res = evaluateRoute({ state, host: "agy", prompt: "fix tests", catalog: MOCK_CATALOG });
   assert.equal(res.action, "pass");
   assert.equal(res.reason, "mode_off");
   assert.equal(res.message, null);
 });
 
 test("single target generates concise one-liner and prevents self-loop", () => {
-  const state = createDefaultState();
+  const state = createDefaultState(undefined, { catalog: MOCK_CATALOG });
   state.mode = "codex";
 
-  const onAgy = evaluateRoute({ state, host: "agy", prompt: "refactor auth" });
+  const onAgy = evaluateRoute({ state, host: "agy", prompt: "refactor auth", catalog: MOCK_CATALOG });
   assert.equal(onAgy.action, "inject");
   assert.match(onAgy.message, /agent-router run codex/);
-  assert.match(onAgy.message, /model=gpt-6\.2-sol, effort=xhigh, fast=off/);
+  assert.match(onAgy.message, /model=auto\(gpt-6\.3-astra\), effort=xhigh, fast=off/);
 
-  const onCodex = evaluateRoute({ state, host: "codex", prompt: "refactor auth" });
+  const onCodex = evaluateRoute({ state, host: "codex", prompt: "refactor auth", catalog: MOCK_CATALOG });
   assert.equal(onCodex.action, "pass");
   assert.equal(onCodex.reason, "self_host");
 
   state.mode = "claude";
-  const onClaude = evaluateRoute({ state, host: "claude", prompt: "review diff" });
+  const onClaude = evaluateRoute({ state, host: "claude", prompt: "review diff", catalog: MOCK_CATALOG });
   assert.equal(onClaude.action, "pass");
   assert.equal(onClaude.reason, "self_host");
 
-  const claudeFromAgy = evaluateRoute({ state, host: "agy", prompt: "review diff" });
+  const claudeFromAgy = evaluateRoute({ state, host: "agy", prompt: "review diff", catalog: MOCK_CATALOG });
   assert.equal(claudeFromAgy.action, "inject");
   assert.match(claudeFromAgy.message, /agent-router run claude/);
-  assert.match(claudeFromAgy.message, /model=claude-opus-5-5, effort=high, fast=off/);
+  assert.match(claudeFromAgy.message, /model=auto\(claude-opus-5-6\), effort=high, fast=off/);
 });
 
 test("dual mode adapts delegation per host to avoid nesting self", () => {
@@ -177,9 +198,13 @@ test("parseRouteCommand rejects unknown flags, conflicting scopes, and ambiguous
   assert.equal(ambiguous.kind, "error");
   assert.match(ambiguous.message, /歧义/);
 
-  const badEffort = parseRouteCommand("/route codex --effort max");
+  const badEffort = parseRouteCommand("/route codex --effort bogus", { catalog: MOCK_CATALOG });
   assert.equal(badEffort.kind, "error");
   assert.match(badEffort.message, /Invalid effort/);
+
+  const validMax = parseRouteCommand("/route codex --effort ultra", { catalog: MOCK_CATALOG });
+  assert.equal(validMax.kind, "use");
+  assert.equal(validMax.codex.effort, "ultra");
 
   const stray = parseRouteCommand("/route codex claude");
   assert.equal(stray.kind, "error");
@@ -237,41 +262,41 @@ test("delegation one-liner always carries the host session and uses a stdin here
 });
 
 test("statusLine formats expected single-line text across modes, policies, and hosts", () => {
-  const state = createDefaultState();
-  assert.equal(formatStatusLine(state, { host: "agy", color: false }), "○ Router: OFF");
+  const state = createDefaultState(undefined, { catalog: MOCK_CATALOG });
+  assert.equal(formatStatusLine(state, { host: "agy", color: false, catalog: MOCK_CATALOG }), "○ Router: OFF");
 
   state.mode = "codex";
   assert.equal(
-    formatStatusLine(state, { host: "agy", color: false }),
-    "⚡ Router: Codex · gpt-6.2-sol · xhigh [exec]"
+    formatStatusLine(state, { host: "agy", color: false, catalog: MOCK_CATALOG }),
+    "⚡ Router: Codex · auto→gpt-6.3-astra · xhigh [exec]"
   );
   assert.equal(
-    formatStatusLine(state, { host: "codex", color: false }),
-    "⚡ Router: Codex (本端) · gpt-6.2-sol · xhigh [exec]"
+    formatStatusLine(state, { host: "codex", color: false, catalog: MOCK_CATALOG }),
+    "⚡ Router: Codex (本端) · auto→gpt-6.3-astra · xhigh [exec]"
   );
 
   state.policy = "always";
   assert.equal(
-    formatStatusLine(state, { host: "agy", color: false }),
-    "⚡ Router: Codex · gpt-6.2-sol · xhigh [all]"
+    formatStatusLine(state, { host: "agy", color: false, catalog: MOCK_CATALOG }),
+    "⚡ Router: Codex · auto→gpt-6.3-astra · xhigh [all]"
   );
   state.policy = "execute";
 
   state.codex.fast = true;
   assert.equal(
-    formatStatusLine(state, { host: "agy", color: false }),
-    "⚡ Router: Codex · gpt-6.2-sol · xhigh · fast [exec]"
+    formatStatusLine(state, { host: "agy", color: false, catalog: MOCK_CATALOG }),
+    "⚡ Router: Codex · auto→gpt-6.3-astra · xhigh · fast [exec]"
   );
 
   state.mode = "claude";
   assert.equal(
-    formatStatusLine(state, { host: "agy", color: false }),
-    "⚡ Router: Claude · opus-5-5 · high [exec]"
+    formatStatusLine(state, { host: "agy", color: false, catalog: MOCK_CATALOG }),
+    "⚡ Router: Claude · auto→opus-5-6 · high [exec]"
   );
 
   state.mode = "codex+claude";
   assert.equal(
-    formatStatusLine(state, { host: "agy", color: false }),
-    "⚡ Router: Codex (gpt-6.2-sol·xhigh·fast) + Claude (opus-5-5·high) [exec]"
+    formatStatusLine(state, { host: "agy", color: false, catalog: MOCK_CATALOG }),
+    "⚡ Router: Codex (auto→gpt-6.3-astra·xhigh·fast) + Claude (auto→opus-5-6·high) [exec]"
   );
 });

@@ -1,17 +1,19 @@
 #!/usr/bin/env node
+import { discoverCatalog, resolveTargetModel } from "../src/catalog.mjs";
 import {
   extractHostCwd,
   extractHostSessionId,
   loadState,
   normalizeSessionKey,
   resolveEffectiveConfig,
+  setAutoUpdateConfig,
   VALID_HOSTS,
   VALID_MODES,
 } from "../src/state.mjs";
-import { formatStatusLine, writeOscTitle } from "../src/statusline.mjs";
-import { executeRouteCommand, parseArgv, parseRouteArgs } from "../src/commands.mjs";
-
-const VERSION = "2.0.0";
+import { formatModelDisplay, formatStatusLine, writeOscTitle } from "../src/statusline.mjs";
+import { executeRouteCommand, parseArgv, parseBoolFlag, parseRouteArgs } from "../src/commands.mjs";
+import { maybeSpawnBackgroundUpdate, readUpdateState } from "../src/updater.mjs";
+import { VERSION } from "../src/version.mjs";
 
 function printHelp() {
   process.stdout.write(`agent-router v${VERSION} — Ultra-thin multi-client default router (AGY / Claude Code / Codex)
@@ -24,13 +26,13 @@ Usage:
       --workspace               Override mode for current directory only (no model/effort/fast)
       --global                  Update global default (default when no --session/--workspace
                                 and $AGENT_ROUTER_SESSION_ID is unset)
-      --model <id>              Update model for selected single target (codex or claude mode)
+      --model <id|auto>         Update model for selected single target (auto = upstream flagship)
       --effort <level>          Update effort for selected single target
       --fast [on|off]           Toggle fast mode for selected single target
-      --codex-model <id>        Update Codex model (works in any mode)
+      --codex-model <id|auto>   Update Codex model (works in any mode)
       --codex-effort <level>    Update Codex effort
       --codex-fast <on|off>     Toggle Codex fast mode
-      --claude-model <id>       Update Claude model (works in any mode)
+      --claude-model <id|auto>  Update Claude model (works in any mode)
       --claude-effort <level>   Update Claude effort
       --claude-fast <on|off>    Toggle Claude fast mode
       --exec                    Delegate only on concrete execution turns (default; discuss/plan stays local)
@@ -41,11 +43,11 @@ Usage:
   agent-router inherit [--session <id> | --workspace]           Drop a session/directory override, follow global again
   agent-router set <codex|claude> [options]                      Update target config without changing mode
       --session <id> | --global
-      --model <id>              Set model ID (auto-added to catalog)
-      --effort <level>          Set reasoning effort
+      --model <id|auto>         Set model ID (auto = follow upstream flagship; custom IDs auto-saved)
+      --effort <level>          Set reasoning effort (dynamically tracks upstream effort levels)
       --fast [on|off]           Toggle fast mode
   agent-router status [options]                                  Show status or statusLine text
-      --json                    Output full state JSON
+      --json                    Output full state JSON (with live catalog & update status)
       --statusline              Output compact single-line statusLine (reads stdin JSON if piped)
       --host <agy|claude|codex> Host context for statusLine
       --session <id>            Evaluate scope for given host session ID
@@ -57,6 +59,12 @@ Usage:
       --cwd <dir>               Working directory (defaults to process.cwd())
       --new                     Start a fresh session instead of resuming
   agent-router reset [codex|claude|all] [--session <id> | --workspace] [--cwd <dir>]
+  agent-router sync [--no-probe] [--json]                        Refresh upstream Codex & Claude model catalogs
+  agent-router update [options]                                  Check & apply plugin code auto-update
+      --check                   Check for a new plugin version without modifying files
+      --auto <on|off>           Enable or disable background auto-update (default: on)
+      --interval <hours>        Set background check interval in hours (default: 6)
+      --json                    Output result as JSON
   agent-router hook <agy|claude|codex>                           Run host hook (reads stdin JSON)
   agent-router install [agy|claude|codex|all]                    Register plugin, hook, and statusLine
   agent-router uninstall [agy|claude|codex|all]                  Cleanly restore original configs
@@ -125,6 +133,14 @@ function parseJsonObject(text) {
   }
 }
 
+function triggerBackgroundUpdateIfDue(state) {
+  try {
+    maybeSpawnBackgroundUpdate(state, { env: process.env });
+  } catch {
+    // never let background update checks interfere with foreground commands
+  }
+}
+
 const ROUTE_COMMANDS = new Set(["use", "set", "policy", "inherit", "reset", "pick"]);
 
 async function main() {
@@ -148,7 +164,7 @@ async function main() {
   }
 
   if (ROUTE_COMMANDS.has(cmd) || VALID_MODES.includes(cmd.toLowerCase())) {
-    const parsed = parseRouteArgs(rawArgs, { extraSpec: { cwd: "string" } });
+    const parsed = parseRouteArgs(rawArgs, { extraSpec: { cwd: "string" }, env: process.env });
     if (parsed.kind === "pick") {
       throw new Error('"pick" is the in-host picker. In a terminal use: agent-router ui [--session <id>]');
     }
@@ -157,6 +173,7 @@ async function main() {
     const viewSession = parsed.scope === "session" ? parsed.sessionId : envSession;
     writeOscTitle(state, { cwd, sessionId: viewSession });
     process.stdout.write(`${text}\n`);
+    triggerBackgroundUpdateIfDue(state);
     return;
   }
 
@@ -186,27 +203,140 @@ async function main() {
       }
     }
 
-    const state = loadState();
+    const liveCatalog = discoverCatalog({ env: process.env });
+    const state = loadState({ env: process.env, catalog: liveCatalog });
     const effective = resolveEffectiveConfig(state, { sessionId, cwd });
+    const updateInfo = readUpdateState({ env: process.env });
 
     if (flags.json) {
-      process.stdout.write(`${JSON.stringify({ ...state, effective }, null, 2)}\n`);
+      const resolvedModels = {
+        codex: resolveTargetModel("codex", effective.codex.model, liveCatalog),
+        claude: resolveTargetModel("claude", effective.claude.model, liveCatalog),
+      };
+      process.stdout.write(
+        `${JSON.stringify({ ...state, packageVersion: VERSION, effective, resolvedModels, liveCatalog, updateState: updateInfo }, null, 2)}\n`
+      );
       return;
     }
     const color = !flags["no-color"] && process.env.NO_COLOR === undefined;
     if (flags.statusline) {
-      process.stdout.write(`${formatStatusLine(state, { host, cwd, sessionId, color })}\n`);
+      process.stdout.write(
+        `${formatStatusLine(state, { host, cwd, sessionId, color, catalog: liveCatalog })}\n`
+      );
+      triggerBackgroundUpdateIfDue(state);
       return;
     }
+    const codexModelLabel = formatModelDisplay("codex", effective.codex.model, {
+      catalog: liveCatalog,
+      short: false,
+    });
+    const claudeModelLabel = formatModelDisplay("claude", effective.claude.model, {
+      catalog: liveCatalog,
+      short: false,
+    });
+    const autoUpdateSummary = state.autoUpdate?.enabled
+      ? `on (every ${state.autoUpdate.intervalHours}h${updateInfo.status ? `, last=${updateInfo.status}` : ""})`
+      : "off";
     process.stdout.write(
-      `${formatStatusLine(state, { host, cwd, sessionId, color: Boolean(color && process.stdout.isTTY) })}\n`
+      `${formatStatusLine(state, { host, cwd, sessionId, color: Boolean(color && process.stdout.isTTY), catalog: liveCatalog })}\n`
     );
     process.stdout.write(
-      `  mode=${effective.mode} (${effective.scope})  policy=${effective.policy}\n` +
-        `  codex:  model=${effective.codex.model}  effort=${effective.codex.effort}  fast=${effective.codex.fast ? "on" : "off"}\n` +
-        `  claude: model=${effective.claude.model}  effort=${effective.claude.effort}  fast=${effective.claude.fast ? "on" : "off"}\n` +
-        `  global: mode=${state.mode}  policy=${state.policy}\n`
+      `  version=${VERSION}  mode=${effective.mode} (${effective.scope})  policy=${effective.policy}\n` +
+        `  codex:  model=${codexModelLabel}  effort=${effective.codex.effort}  fast=${effective.codex.fast ? "on" : "off"}  (catalog: ${liveCatalog.codex.source})\n` +
+        `  claude: model=${claudeModelLabel}  effort=${effective.claude.effort}  fast=${effective.claude.fast ? "on" : "off"}  (catalog: ${liveCatalog.claude.source})\n` +
+        `  global: mode=${state.mode}  policy=${state.policy}  auto-update=${autoUpdateSummary}\n`
     );
+    return;
+  }
+
+  if (cmd === "sync") {
+    const { positionals, flags } = parseArgv(rest, {
+      "no-probe": "switch",
+      json: "switch",
+    });
+    if (positionals.length > 0) throw new Error(`Unexpected argument "${positionals[0]}" for sync.`);
+    const state = loadState({ env: process.env, createIfMissing: false });
+    const { syncCatalog } = await import("../src/catalog.mjs");
+    const res = await syncCatalog({
+      env: process.env,
+      probeCodex: !flags["no-probe"],
+      codexBin: state.providers?.codex?.bin || "codex",
+      codexProviderConfig: state.providers?.codex || {},
+    });
+    if (flags.json) {
+      process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+      return;
+    }
+    const cx = res.catalog.codex;
+    const cl = res.catalog.claude;
+    process.stdout.write(
+      `✓ 上游模型目录已同步\n` +
+        `  Codex  [${cx.source}]: flagship=${cx.defaultModel || "auto (CLI default)"}  models=${cx.models.slice(0, 6).join(", ")}  efforts=${cx.allEfforts.join("/")}\n` +
+        `  Claude [${cl.source}]: flagship=${cl.defaultModel || "opus"}  models=${cl.models.slice(0, 6).join(", ")}  efforts=${cl.allEfforts.join("/")}\n`
+    );
+    if (res.probeError && !flags["no-probe"]) {
+      process.stdout.write(`  ℹ Codex app-server 实时探测未成功（已使用本地缓存/兜底）：${res.probeError}\n`);
+    }
+    return;
+  }
+
+  if (cmd === "update") {
+    const { positionals, flags } = parseArgv(rest, {
+      check: "switch",
+      auto: "onoff",
+      interval: "string",
+      background: "switch",
+      json: "switch",
+    });
+    if (positionals.length > 0) throw new Error(`Unexpected argument "${positionals[0]}" for update.`);
+
+    const hasConfigEdit = flags.auto !== undefined || flags.interval !== undefined;
+    if (hasConfigEdit) {
+      const patch = {};
+      if (flags.auto !== undefined) patch.enabled = parseBoolFlag(flags.auto);
+      if (flags.interval !== undefined) patch.intervalHours = Number(flags.interval);
+      const updatedState = setAutoUpdateConfig(patch, { env: process.env });
+      if (!flags.check) {
+        if (flags.json) {
+          process.stdout.write(`${JSON.stringify({ autoUpdate: updatedState.autoUpdate }, null, 2)}\n`);
+        } else {
+          process.stdout.write(
+            `✓ 插件自动更新已设为：${updatedState.autoUpdate.enabled ? "开启" : "关闭"}（检查间隔 ${updatedState.autoUpdate.intervalHours} 小时）\n`
+          );
+        }
+        return;
+      }
+    }
+
+    const { checkAndApplyUpdate } = await import("../src/updater.mjs");
+    const result = await checkAndApplyUpdate({
+      checkOnly: Boolean(flags.check),
+      background: Boolean(flags.background),
+      env: process.env,
+    });
+    if (flags.background) {
+      return;
+    }
+    if (flags.json) {
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      if (result.status === "error") process.exitCode = 1;
+      return;
+    }
+    const prefix =
+      result.status === "error"
+        ? "⚠"
+        : result.status === "updated" || result.status === "up_to_date"
+          ? "✓"
+          : "ℹ";
+    process.stdout.write(`${prefix} ${result.message}\n`);
+    if (Array.isArray(result.commits) && result.commits.length > 0) {
+      for (const line of result.commits) {
+        process.stdout.write(`  · ${line}\n`);
+      }
+    }
+    if (result.status === "error") {
+      process.exitCode = 1;
+    }
     return;
   }
 
@@ -221,6 +351,7 @@ async function main() {
     if (output) {
       process.stdout.write(output);
     }
+    triggerBackgroundUpdateIfDue(loadState({ env: process.env, createIfMissing: false }));
     return;
   }
 
@@ -232,6 +363,7 @@ async function main() {
       cwd: flags.cwd || process.cwd(),
       sessionId: flags.session || envSession,
     });
+    triggerBackgroundUpdateIfDue(loadState({ env: process.env, createIfMissing: false }));
     return;
   }
 
@@ -258,6 +390,7 @@ async function main() {
     if (result.text) {
       process.stdout.write(`${result.text}${result.text.endsWith("\n") ? "" : "\n"}`);
     }
+    triggerBackgroundUpdateIfDue(loadState({ env: process.env, createIfMissing: false }));
     return;
   }
 

@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { discoverCatalog, resolveTargetModel } from "../catalog.mjs";
 import {
   getSessionId,
   loadState,
@@ -102,9 +103,14 @@ export async function runProvider(
   }
 
   const resolvedCwd = normalizeCwd(cwd);
-  const state = loadState({ env });
+  const liveCatalog = discoverCatalog({ env });
+  const state = loadState({ env, catalog: liveCatalog });
   const effective = resolveEffectiveConfig(state, { sessionId, cwd: resolvedCwd });
-  const config = effective[target];
+  const modelInfo = resolveTargetModel(target, effective[target].model, liveCatalog);
+  const config = {
+    ...effective[target],
+    model: modelInfo.resolved,
+  };
   const providerConfig = state.providers?.[target] || {};
   const bin = providerConfig.bin || target;
   const existingSessionId = newSession ? null : getSessionId(state, target, resolvedCwd, sessionId);
@@ -132,6 +138,8 @@ export async function runProvider(
         bin,
         args: res.args || [],
         cwd: resolvedCwd,
+        model: modelInfo.resolved,
+        configuredModel: modelInfo.configured,
         sessionId: res.sessionId || existingSessionId,
         text: res.text,
         stderr: res.stderr || "",
@@ -164,6 +172,8 @@ export async function runProvider(
     bin,
     args,
     cwd: resolvedCwd,
+    model: modelInfo.resolved,
+    configuredModel: modelInfo.configured,
     sessionId: parsed.sessionId || existingSessionId,
     text: parsed.text,
     stderr,

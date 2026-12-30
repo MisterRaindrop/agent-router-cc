@@ -6,7 +6,11 @@
 // The draft logic (createTuiModel / handleTuiKey / commitTuiDraft) is pure and
 // tested without a terminal; runTui only wires it to stdin/stdout.
 import {
-  EFFORT_OPTIONS,
+  discoverCatalog,
+  getEffortOptions,
+  getSelectableModels,
+} from "./catalog.mjs";
+import {
   applyRouteChange,
   loadState,
   normalizeCwd,
@@ -15,6 +19,7 @@ import {
 } from "./state.mjs";
 import {
   formatBadge,
+  formatModelDisplay,
   formatStatusLine,
   writeOscTitle,
 } from "./statusline.mjs";
@@ -72,14 +77,24 @@ function cycleValue(list, current, delta) {
   return list[(idx + delta + list.length) % list.length];
 }
 
-function renderPills(options, activeValue, activeColor) {
+function renderPills(options, activeValue, activeColor, labelFn = (x) => x) {
   return options
-    .map((opt) =>
-      opt === activeValue
-        ? `${A.bold}${activeColor}[${opt}]${A.reset}`
-        : `${A.dim} ${opt} ${A.reset}`
-    )
+    .map((opt) => {
+      const text = labelFn(opt);
+      return opt === activeValue
+        ? `${A.bold}${activeColor}[${text}]${A.reset}`
+        : `${A.dim} ${text} ${A.reset}`;
+    })
     .join(" ");
+}
+
+function tuiEffortOptions(model, target) {
+  const opts = getEffortOptions(target, model.draft[target].model, model.liveCatalog);
+  const current = model.draft[target].effort;
+  if (current && !opts.includes(current)) {
+    return [...opts, current];
+  }
+  return opts;
 }
 
 function getSubRows(target) {
@@ -118,7 +133,11 @@ export function parseKey(buf) {
   return { name: "unknown", raw: s };
 }
 
-export function createTuiModel(state, { cwd = process.cwd(), sessionId = null } = {}) {
+export function createTuiModel(
+  state,
+  { cwd = process.cwd(), sessionId = null, env = process.env, catalog = null } = {}
+) {
+  const liveCatalog = catalog || discoverCatalog({ env });
   const sid = normalizeSessionKey(sessionId);
   const effective = resolveEffectiveConfig(state, { sessionId: sid, cwd });
   const scopes = sid ? ["session", "global", "workspace"] : ["global", "workspace"];
@@ -127,6 +146,7 @@ export function createTuiModel(state, { cwd = process.cwd(), sessionId = null } 
     cwd,
     sessionId: sid,
     base: state,
+    liveCatalog,
     scopes,
     initialScope: scope,
     scope,
@@ -138,8 +158,8 @@ export function createTuiModel(state, { cwd = process.cwd(), sessionId = null } 
     draft: { codex: { ...effective.codex }, claude: { ...effective.claude } },
     dirty: { codex: new Set(), claude: new Set() },
     catalog: {
-      codexModels: [...state.catalog.codexModels],
-      claudeModels: [...state.catalog.claudeModels],
+      codexModels: getSelectableModels("codex", state, liveCatalog),
+      claudeModels: getSelectableModels("claude", state, liveCatalog),
     },
     view: "root",
     rootCursor: 0,
@@ -290,7 +310,8 @@ export function handleTuiKey(model, key) {
   } else if (activeRow.kind === "effort") {
     if (key.name === "left" || key.name === "right" || key.name === "space") {
       const delta = key.name === "left" ? -1 : 1;
-      setDraft(model, target, "effort", cycleValue(EFFORT_OPTIONS[target], model.draft[target].effort, delta));
+      const efforts = tuiEffortOptions(model, target);
+      setDraft(model, target, "effort", cycleValue(efforts, model.draft[target].effort, delta));
       return "continue";
     }
   } else if (activeRow.kind === "fast") {
@@ -346,8 +367,8 @@ export function buildTuiChange(model) {
 export function commitTuiDraft(model, { env = process.env } = {}) {
   const change = buildTuiChange(model);
   const hasWrite = change.mode !== undefined || change.policy !== undefined || change.codex || change.claude;
-  if (!hasWrite) return loadState({ env, createIfMissing: false });
-  return applyRouteChange(change, { env });
+  if (!hasWrite) return loadState({ env, createIfMissing: false, catalog: model.liveCatalog });
+  return applyRouteChange(change, { env, catalog: model.liveCatalog });
 }
 
 // The state the bottom bar would show after saving (for preview only).
@@ -404,6 +425,7 @@ export function renderTui(model) {
       cwd: model.cwd,
       sessionId: model.scope === "global" ? null : model.sessionId,
       color: true,
+      catalog: model.liveCatalog,
     })}`
   );
   lines.push(`${A.dim}${"─".repeat(68)}${A.reset}`);
@@ -421,7 +443,7 @@ export function renderTui(model) {
       const pointer = isCursor ? `${A.bold}${A.white}❯${A.reset}` : " ";
       const box = isChecked ? `${A.bold}${item.color}[✓]${A.reset}` : `${A.dim}[ ]${A.reset}`;
       const nameStr = `${isCursor ? A.bold : ""}${item.color}${item.label.padEnd(10)}${A.reset}`;
-      const badge = `${item.color}${formatBadge(item.id, model.draft[item.id])}${A.reset}`;
+      const badge = `${item.color}${formatBadge(item.id, model.draft[item.id], { catalog: model.liveCatalog })}${A.reset}`;
       const hint = `${A.dim}[→ 调模型/深度/Fast]${A.reset}`;
       const rowBg = isCursor ? A.bgSel : "";
       lines.push(`${rowBg} ${pointer} ${box} ${nameStr} ${badge}  ${hint} ${A.reset}`);
@@ -463,11 +485,14 @@ export function renderTui(model) {
         const isEditing = model.customInput && model.customInput.target === target;
         const val = isEditing
           ? `${A.bold}${A.white}${model.customInput.value}█${A.reset} ${A.dim}(Enter 确认 / Esc 取消)${A.reset}`
-          : `${renderPills(models, cfg.model, titleColor)}  ${A.dim}[c 自定义]${A.reset}`;
+          : `${renderPills(models, cfg.model, titleColor, (m) =>
+              formatModelDisplay(target, m, { catalog: model.liveCatalog, short: false })
+            )}  ${A.dim}[c 自定义]${A.reset}`;
         lines.push(`${rowBg} ${pointer} ${A.bold}${row.label}${A.reset} ${val} ${A.reset}`);
       } else if (row.kind === "effort") {
+        const efforts = tuiEffortOptions(model, target);
         lines.push(
-          `${rowBg} ${pointer} ${A.bold}${row.label}${A.reset} ${renderPills(EFFORT_OPTIONS[target], cfg.effort, titleColor)} ${A.reset}`
+          `${rowBg} ${pointer} ${A.bold}${row.label}${A.reset} ${renderPills(efforts, cfg.effort, titleColor)} ${A.reset}`
         );
       } else if (row.kind === "fast") {
         const fastView = cfg.fast
@@ -509,7 +534,7 @@ export async function runTui({
   }
 
   // Reading must not create state.json: cancelling has to leave disk untouched.
-  const model = createTuiModel(loadState({ env, createIfMissing: false }), { cwd, sessionId });
+  const model = createTuiModel(loadState({ env, createIfMissing: false }), { cwd, sessionId, env });
 
   let restored = false;
   const restoreTerminal = () => {
@@ -572,8 +597,11 @@ export async function runTui({
             return;
           }
           const viewSession = model.scope === "global" ? null : model.sessionId;
-          writeOscTitle(saved, { cwd, sessionId: viewSession, stdout, stdin });
-          finish(0, `${formatStatusLine(saved, { cwd, sessionId: model.sessionId, color: true })}\n`);
+          writeOscTitle(saved, { cwd, sessionId: viewSession, stdout, stdin, env, catalog: model.liveCatalog });
+          finish(
+            0,
+            `${formatStatusLine(saved, { cwd, sessionId: model.sessionId, color: true, env, catalog: model.liveCatalog })}\n`
+          );
           return;
         }
         stdout.write(renderTui(model));

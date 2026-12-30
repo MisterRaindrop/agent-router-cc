@@ -1,12 +1,30 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import {
+  AUTO_MODEL,
+  FALLBACK_EFFORTS,
+  FALLBACK_MODELS,
+  discoverCatalog,
+  getAllowedEfforts,
+  getSelectableModels,
+  isAutoModel,
+} from "./catalog.mjs";
+
+export { AUTO_MODEL };
 
 export const VALID_MODES = ["off", "codex", "claude", "codex+claude"];
 export const VALID_TARGETS = ["codex", "claude"];
 export const VALID_HOSTS = ["agy", "claude", "codex"];
 export const VALID_POLICIES = ["execute", "always"];
 export const DEFAULT_POLICY = "execute";
+export const CURRENT_SCHEMA_REVISION = 2;
+export const DEFAULT_AUTO_UPDATE_INTERVAL_HOURS = 6;
+
+const LEGACY_V20_CODEX_DEFAULT = "gpt-6.2-sol";
+const LEGACY_V20_CLAUDE_DEFAULT = "claude-opus-5-5";
+const LEGACY_V20_CODEX_CATALOG = new Set(["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol"]);
+const LEGACY_V20_CLAUDE_CATALOG = new Set(["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1"]);
 
 export function normalizePolicy(value) {
   const s = String(value ?? "").trim().toLowerCase();
@@ -16,37 +34,50 @@ export function normalizePolicy(value) {
 }
 
 export const EFFORT_OPTIONS = {
-  codex: ["low", "medium", "high", "xhigh"],
-  claude: ["low", "medium", "high", "max"],
+  codex: [...FALLBACK_EFFORTS.codex],
+  claude: [...FALLBACK_EFFORTS.claude],
 };
 
 export const DEFAULT_CATALOG = {
-  codexModels: ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol"],
-  claudeModels: ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1"],
+  codexModels: [AUTO_MODEL, ...FALLBACK_MODELS.codex],
+  claudeModels: [AUTO_MODEL, ...FALLBACK_MODELS.claude],
 };
 
 const MAX_CONVERSATIONS = 200;
 
-export function createDefaultState(now = new Date().toISOString()) {
-  return {
+export function createDefaultState(
+  now = new Date().toISOString(),
+  { env = process.env, catalog = null } = {}
+) {
+  const live = catalog || discoverCatalog({ env });
+  const base = {
     version: 2,
+    schemaRevision: CURRENT_SCHEMA_REVISION,
     mode: "off",
     policy: DEFAULT_POLICY,
     scope: "global",
     updatedAt: now,
     codex: {
-      model: "gpt-6.2-sol",
+      model: AUTO_MODEL,
       effort: "xhigh",
       fast: false,
     },
     claude: {
-      model: "claude-opus-5-5",
+      model: AUTO_MODEL,
       effort: "high",
       fast: false,
     },
+    customModels: {
+      codex: [],
+      claude: [],
+    },
     catalog: {
-      codexModels: [...DEFAULT_CATALOG.codexModels],
-      claudeModels: [...DEFAULT_CATALOG.claudeModels],
+      codexModels: [],
+      claudeModels: [],
+    },
+    autoUpdate: {
+      enabled: true,
+      intervalHours: DEFAULT_AUTO_UPDATE_INTERVAL_HOURS,
     },
     providers: {
       codex: {
@@ -64,13 +95,22 @@ export function createDefaultState(now = new Date().toISOString()) {
     workspaces: {},
     conversations: {},
   };
+  base.catalog = {
+    codexModels: getSelectableModels("codex", base, live),
+    claudeModels: getSelectableModels("claude", base, live),
+  };
+  return base;
 }
 
 export function getRouterHome(env = process.env) {
   if (env.AGENT_ROUTER_HOME && env.AGENT_ROUTER_HOME.trim()) {
     return path.resolve(env.AGENT_ROUTER_HOME.trim());
   }
-  return path.join(os.homedir(), ".agent-router");
+  const home =
+    env.HOME && String(env.HOME).trim()
+      ? path.resolve(String(env.HOME).trim())
+      : os.homedir();
+  return path.join(home, ".agent-router");
 }
 
 export function getStatePath(env = process.env) {
@@ -155,7 +195,7 @@ export function atomicWriteJson(filePath, data) {
   }
 }
 
-function uniqueStrings(list, fallback) {
+function uniqueStrings(list, fallback = []) {
   if (!Array.isArray(list) || list.length === 0) {
     return [...fallback];
   }
@@ -170,13 +210,19 @@ function uniqueStrings(list, fallback) {
   return out.length > 0 ? out : [...fallback];
 }
 
-function normalizeProviderOverride(raw, target) {
+function normalizeModelValue(rawModel, fallback) {
+  if (typeof rawModel !== "string" || !rawModel.trim()) return fallback;
+  const trimmed = rawModel.trim();
+  return isAutoModel(trimmed) ? AUTO_MODEL : trimmed;
+}
+
+function normalizeProviderOverride(raw, target, allowedEfforts) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const out = {};
   if (typeof raw.model === "string" && raw.model.trim()) {
-    out.model = raw.model.trim();
+    out.model = normalizeModelValue(raw.model, AUTO_MODEL);
   }
-  if (typeof raw.effort === "string" && EFFORT_OPTIONS[target].includes(raw.effort.trim().toLowerCase())) {
+  if (typeof raw.effort === "string" && allowedEfforts.includes(raw.effort.trim().toLowerCase())) {
     out.effort = raw.effort.trim().toLowerCase();
   }
   if (typeof raw.fast === "boolean") {
@@ -205,7 +251,7 @@ function normalizeWorkspaces(rawWorkspaces) {
   return out;
 }
 
-function normalizeConversations(rawConversations) {
+function normalizeConversations(rawConversations, allowedEffortsByTarget) {
   if (!rawConversations || typeof rawConversations !== "object" || Array.isArray(rawConversations)) {
     return {};
   }
@@ -215,8 +261,8 @@ function normalizeConversations(rawConversations) {
     if (!cleanKey || !entry || typeof entry !== "object") continue;
     const mode = VALID_MODES.includes(entry.mode) ? entry.mode : null;
     const policy = normalizePolicy(entry.policy);
-    const codex = normalizeProviderOverride(entry.codex, "codex");
-    const claude = normalizeProviderOverride(entry.claude, "claude");
+    const codex = normalizeProviderOverride(entry.codex, "codex", allowedEffortsByTarget.codex);
+    const claude = normalizeProviderOverride(entry.claude, "claude", allowedEffortsByTarget.claude);
     const sessions = entry.sessions && typeof entry.sessions === "object" ? entry.sessions : {};
     const normSessions = {
       codex: typeof sessions.codex === "string" && sessions.codex ? sessions.codex : null,
@@ -250,54 +296,103 @@ function normalizeConversations(rawConversations) {
   return Object.fromEntries(entries);
 }
 
-export function normalizeState(raw) {
-  const defaults = createDefaultState();
+function normalizeAutoUpdate(rawAutoUpdate, defaults) {
+  const src =
+    rawAutoUpdate && typeof rawAutoUpdate === "object" && !Array.isArray(rawAutoUpdate)
+      ? rawAutoUpdate
+      : {};
+  const enabled = typeof src.enabled === "boolean" ? src.enabled : defaults.autoUpdate.enabled;
+  const intervalHours =
+    typeof src.intervalHours === "number" &&
+    Number.isFinite(src.intervalHours) &&
+    src.intervalHours > 0
+      ? src.intervalHours
+      : defaults.autoUpdate.intervalHours;
+  return { enabled, intervalHours };
+}
+
+export function normalizeState(raw, { env = process.env, catalog = null } = {}) {
+  const live = catalog || discoverCatalog({ env });
+  const defaults = createDefaultState(undefined, { env, catalog: live });
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     return defaults;
   }
 
+  const allowedEffortsByTarget = {
+    codex: getAllowedEfforts("codex", live),
+    claude: getAllowedEfforts("claude", live),
+  };
+
   const codexRaw = raw.codex && typeof raw.codex === "object" ? raw.codex : {};
   const claudeRaw = raw.claude && typeof raw.claude === "object" ? raw.claude : {};
   const catalogRaw = raw.catalog && typeof raw.catalog === "object" ? raw.catalog : {};
+  const customRaw = raw.customModels && typeof raw.customModels === "object" ? raw.customModels : {};
   const providersRaw = raw.providers && typeof raw.providers === "object" ? raw.providers : {};
   const codexProvider = providersRaw.codex && typeof providersRaw.codex === "object" ? providersRaw.codex : {};
   const claudeProvider = providersRaw.claude && typeof providersRaw.claude === "object" ? providersRaw.claude : {};
 
-  const codexModel =
-    typeof codexRaw.model === "string" && codexRaw.model.trim()
-      ? codexRaw.model.trim()
-      : defaults.codex.model;
-  const claudeModel =
-    typeof claudeRaw.model === "string" && claudeRaw.model.trim()
-      ? claudeRaw.model.trim()
-      : defaults.claude.model;
+  // One-time seamless upgrade from v2.0.0 states that stored hardcoded default
+  // models (`gpt-6.2-sol`, `claude-opus-5-5`) and frozen default catalogs.
+  // Once saved at schemaRevision >= 2, explicit pins to those models are kept.
+  const isLegacyV20 = !(typeof raw.schemaRevision === "number" && raw.schemaRevision >= CURRENT_SCHEMA_REVISION);
 
-  const codexModels = uniqueStrings(catalogRaw.codexModels, defaults.catalog.codexModels);
-  if (!codexModels.includes(codexModel)) codexModels.push(codexModel);
+  let codexModel = normalizeModelValue(codexRaw.model, defaults.codex.model);
+  let claudeModel = normalizeModelValue(claudeRaw.model, defaults.claude.model);
 
-  const claudeModels = uniqueStrings(catalogRaw.claudeModels, defaults.catalog.claudeModels);
-  if (!claudeModels.includes(claudeModel)) claudeModels.push(claudeModel);
+  let customCodex = uniqueStrings(customRaw.codex, []).filter((m) => !isAutoModel(m));
+  let customClaude = uniqueStrings(customRaw.claude, []).filter((m) => !isAutoModel(m));
 
-  return {
+  if (isLegacyV20) {
+    if (codexModel === LEGACY_V20_CODEX_DEFAULT) codexModel = AUTO_MODEL;
+    if (claudeModel === LEGACY_V20_CLAUDE_DEFAULT) claudeModel = AUTO_MODEL;
+
+    const legacyExtraCodex = uniqueStrings(catalogRaw.codexModels, []).filter(
+      (m) => !isAutoModel(m) && !LEGACY_V20_CODEX_CATALOG.has(m)
+    );
+    const legacyExtraClaude = uniqueStrings(catalogRaw.claudeModels, []).filter(
+      (m) => !isAutoModel(m) && !LEGACY_V20_CLAUDE_CATALOG.has(m)
+    );
+    customCodex = uniqueStrings([...customCodex, ...legacyExtraCodex], []);
+    customClaude = uniqueStrings([...customClaude, ...legacyExtraClaude], []);
+  }
+
+  const codexEffort =
+    typeof codexRaw.effort === "string" &&
+    allowedEffortsByTarget.codex.includes(codexRaw.effort.trim().toLowerCase())
+      ? codexRaw.effort.trim().toLowerCase()
+      : defaults.codex.effort;
+  const claudeEffort =
+    typeof claudeRaw.effort === "string" &&
+    allowedEffortsByTarget.claude.includes(claudeRaw.effort.trim().toLowerCase())
+      ? claudeRaw.effort.trim().toLowerCase()
+      : defaults.claude.effort;
+
+  const state = {
     version: 2,
+    schemaRevision: CURRENT_SCHEMA_REVISION,
     mode: VALID_MODES.includes(raw.mode) ? raw.mode : defaults.mode,
     policy: normalizePolicy(raw.policy) || defaults.policy,
     scope: raw.scope === "workspace" ? "workspace" : "global",
     updatedAt: typeof raw.updatedAt === "string" && raw.updatedAt ? raw.updatedAt : defaults.updatedAt,
     codex: {
       model: codexModel,
-      effort: EFFORT_OPTIONS.codex.includes(codexRaw.effort) ? codexRaw.effort : defaults.codex.effort,
+      effort: codexEffort,
       fast: typeof codexRaw.fast === "boolean" ? codexRaw.fast : defaults.codex.fast,
     },
     claude: {
       model: claudeModel,
-      effort: EFFORT_OPTIONS.claude.includes(claudeRaw.effort) ? claudeRaw.effort : defaults.claude.effort,
+      effort: claudeEffort,
       fast: typeof claudeRaw.fast === "boolean" ? claudeRaw.fast : defaults.claude.fast,
     },
-    catalog: {
-      codexModels,
-      claudeModels,
+    customModels: {
+      codex: customCodex,
+      claude: customClaude,
     },
+    catalog: {
+      codexModels: [],
+      claudeModels: [],
+    },
+    autoUpdate: normalizeAutoUpdate(raw.autoUpdate, defaults),
     providers: {
       codex: {
         bin: typeof codexProvider.bin === "string" && codexProvider.bin.trim()
@@ -330,8 +425,15 @@ export function normalizeState(raw) {
       },
     },
     workspaces: normalizeWorkspaces(raw.workspaces),
-    conversations: normalizeConversations(raw.conversations),
+    conversations: normalizeConversations(raw.conversations, allowedEffortsByTarget),
   };
+
+  state.catalog = {
+    codexModels: getSelectableModels("codex", state, live),
+    claudeModels: getSelectableModels("claude", state, live),
+  };
+
+  return state;
 }
 
 // Create `filePath` with `data` only if it does not exist yet (never clobbers a
@@ -380,14 +482,14 @@ function quarantineCorruptState(statePath, content, err, env) {
   }
 }
 
-export function loadState({ env = process.env, createIfMissing = true, repairCorrupt = false } = {}) {
+export function loadState({ env = process.env, createIfMissing = true, repairCorrupt = false, catalog = null } = {}) {
   const statePath = getStatePath(env);
   let content;
   try {
     content = fs.readFileSync(statePath, "utf8");
   } catch (err) {
     if (err && err.code === "ENOENT") {
-      const initial = createDefaultState();
+      const initial = createDefaultState(undefined, { env, catalog });
       if (createIfMissing) {
         try {
           createJsonIfMissing(statePath, initial);
@@ -410,16 +512,20 @@ export function loadState({ env = process.env, createIfMissing = true, repairCor
         `[agent-router] warning: ${statePath} is not valid JSON (${err?.message || err}); using defaults without modifying file.\n`
       );
     }
-    return createDefaultState();
+    return createDefaultState(undefined, { env, catalog });
   }
-  return normalizeState(parsed);
+  return normalizeState(parsed, { env, catalog });
 }
 
-export function saveState(state, { env = process.env } = {}) {
-  const normalized = normalizeState({
-    ...state,
-    updatedAt: new Date().toISOString(),
-  });
+export function saveState(state, { env = process.env, catalog = null } = {}) {
+  const normalized = normalizeState(
+    {
+      ...state,
+      schemaRevision: CURRENT_SCHEMA_REVISION,
+      updatedAt: new Date().toISOString(),
+    },
+    { env, catalog }
+  );
   atomicWriteJson(getStatePath(env), normalized);
   return normalized;
 }
@@ -660,24 +766,26 @@ export function getWorkspaceOverride(state, cwd = process.cwd()) {
 
 // Validate a provider patch without touching any state. Returns only the
 // fields that were given, normalized; throws on the first invalid one.
-export function normalizeProviderPatch(target, patch = {}) {
+export function normalizeProviderPatch(target, patch = {}, { env = process.env, catalog = null } = {}) {
   if (!VALID_TARGETS.includes(target)) {
     throw new Error(`Invalid target "${target}". Expected one of: ${VALID_TARGETS.join(", ")}`);
   }
   const out = {};
   if (!patch || typeof patch !== "object") return out;
   if (patch.model !== undefined) {
-    const model = String(patch.model).trim();
-    if (!model) {
+    const raw = String(patch.model).trim();
+    if (!raw) {
       throw new Error("Model ID cannot be empty.");
     }
-    out.model = model;
+    out.model = isAutoModel(raw) ? AUTO_MODEL : raw;
   }
   if (patch.effort !== undefined) {
     const effort = String(patch.effort).trim().toLowerCase();
-    if (!EFFORT_OPTIONS[target].includes(effort)) {
+    const live = catalog || discoverCatalog({ env });
+    const allowed = getAllowedEfforts(target, live);
+    if (!allowed.includes(effort)) {
       throw new Error(
-        `Invalid effort "${effort}" for ${target}. Expected one of: ${EFFORT_OPTIONS[target].join(", ")}`
+        `Invalid effort "${effort}" for ${target}. Expected one of: ${allowed.join(", ")}`
       );
     }
     out.effort = effort;
@@ -691,10 +799,16 @@ export function normalizeProviderPatch(target, patch = {}) {
   return out;
 }
 
-function addToCatalog(state, target, model) {
-  const key = `${target}Models`;
-  if (!Array.isArray(state.catalog[key])) state.catalog[key] = [];
-  if (!state.catalog[key].includes(model)) state.catalog[key].push(model);
+function addToCustomModels(state, target, model, live) {
+  if (!model || isAutoModel(model)) return;
+  const discovered = live?.[target]?.models || [];
+  if (!state.customModels || typeof state.customModels !== "object") {
+    state.customModels = { codex: [], claude: [] };
+  }
+  if (!Array.isArray(state.customModels[target])) state.customModels[target] = [];
+  if (!discovered.includes(model) && !state.customModels[target].includes(model)) {
+    state.customModels[target].push(model);
+  }
 }
 
 // The single write path for route changes. Everything is validated before
@@ -707,7 +821,7 @@ function addToCatalog(state, target, model) {
 //   scope "global":    top-level mode / codex / claude only
 export function applyRouteChange(
   { scope, sessionId = null, cwd = process.cwd(), mode, policy, codex, claude } = {},
-  { env = process.env } = {}
+  { env = process.env, catalog = null } = {}
 ) {
   if (!["session", "workspace", "global"].includes(scope)) {
     throw new Error(`Invalid scope "${scope}". Expected session, workspace, or global.`);
@@ -726,9 +840,10 @@ export function applyRouteChange(
       throw new Error(`Invalid policy "${policy}". Expected one of: ${VALID_POLICIES.join(", ")}`);
     }
   }
+  const live = catalog || discoverCatalog({ env });
   const patches = {
-    codex: normalizeProviderPatch("codex", codex || {}),
-    claude: normalizeProviderPatch("claude", claude || {}),
+    codex: normalizeProviderPatch("codex", codex || {}, { env, catalog: live }),
+    claude: normalizeProviderPatch("claude", claude || {}, { env, catalog: live }),
   };
   const hasPatch = Object.keys(patches.codex).length > 0 || Object.keys(patches.claude).length > 0;
   if (scope === "workspace" && (hasPatch || normalizedPolicy !== undefined)) {
@@ -739,7 +854,7 @@ export function applyRouteChange(
 
   return updateState((state) => {
     for (const target of VALID_TARGETS) {
-      if (patches[target].model) addToCatalog(state, target, patches[target].model);
+      if (patches[target].model) addToCustomModels(state, target, patches[target].model, live);
     }
     if (scope === "session") {
       const { entry } = ensureConversationEntry(state, sKey);
@@ -762,6 +877,30 @@ export function applyRouteChange(
         }
       }
     }
+    return state;
+  }, { env });
+}
+
+export function setAutoUpdateConfig(patch = {}, { env = process.env } = {}) {
+  const nextPatch = {};
+  if (patch.enabled !== undefined) {
+    if (typeof patch.enabled !== "boolean") {
+      throw new Error(`Invalid autoUpdate.enabled value "${patch.enabled}". Expected true or false.`);
+    }
+    nextPatch.enabled = patch.enabled;
+  }
+  if (patch.intervalHours !== undefined) {
+    const num = Number(patch.intervalHours);
+    if (!Number.isFinite(num) || num <= 0 || num > 720) {
+      throw new Error(`Invalid autoUpdate.intervalHours "${patch.intervalHours}". Expected a number between 0 and 720.`);
+    }
+    nextPatch.intervalHours = num;
+  }
+  return updateState((state) => {
+    state.autoUpdate = {
+      ...(state.autoUpdate || { enabled: true, intervalHours: DEFAULT_AUTO_UPDATE_INTERVAL_HOURS }),
+      ...nextPatch,
+    };
     return state;
   }, { env });
 }

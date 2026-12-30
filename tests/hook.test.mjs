@@ -8,7 +8,68 @@ import { handleAgyHook, handleClaudeHook, handleCodexHook, runHook } from "../sr
 
 function makeEnv() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-router-hook-"));
-  return { dir, env: { ...process.env, AGENT_ROUTER_HOME: dir } };
+  const env = { ...process.env, HOME: dir, AGENT_ROUTER_HOME: dir, AGENT_ROUTER_NO_AUTO_UPDATE: "1" };
+  delete env.CODEX_HOME;
+  delete env.CLAUDE_CONFIG_DIR;
+  // Seed deterministic upstream caches inside the sandbox home so hook tests
+  // assert live auto→flagship resolution identically on every machine/CI.
+  fs.mkdirSync(path.join(dir, ".codex"), { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, ".codex", "models_cache.json"),
+    JSON.stringify({
+      fetched_at: "2026-12-30T06:00:00Z",
+      models: [
+        {
+          slug: "gpt-6.3-astra",
+          visibility: "list",
+          priority: 1,
+          supported_reasoning_levels: [
+            { effort: "low" },
+            { effort: "medium" },
+            { effort: "high" },
+            { effort: "xhigh" },
+            { effort: "max" },
+            { effort: "ultra" },
+            { effort: "persistent" },
+          ],
+        },
+        {
+          slug: "gpt-6.2-astra",
+          visibility: "list",
+          priority: 2,
+          supported_reasoning_levels: [{ effort: "high" }, { effort: "xhigh" }],
+        },
+      ],
+    })
+  );
+  const claudeCatalogDir = path.join(dir, ".claude", "cache", "model-catalog");
+  fs.mkdirSync(claudeCatalogDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(claudeCatalogDir, "test-cc.json"),
+    JSON.stringify({
+      version: 2,
+      fetchedAt: 1798592429397,
+      catalog: {
+        surface: "cc",
+        config: {
+          id: "cc",
+          models: [
+            {
+              id: "claude-opus-5-6",
+              section: "main",
+              runtime: { effort_levels: ["low", "medium", "high", "xhigh", "max"] },
+            },
+            {
+              id: "claude-fable-5-2",
+              section: "main",
+              runtime: { effort_levels: ["low", "medium", "high", "xhigh", "max"] },
+            },
+          ],
+        },
+      },
+    })
+  );
+  return { dir, env };
 }
 
 function agyMarkdown(out) {
@@ -101,7 +162,7 @@ test("AGY bare /agent-router:route opens Option 2 interactive picker directly fr
     const msg = out.injectSteps[0].systemMessage.systemMessage;
     assert.match(msg, /第 1 次 ask_question 只放 2 张卡/);
     assert.match(msg, /Q1「启用哪些目标端？」\(is_multi_select: true\)/);
-    assert.match(msg, /Codex \(gpt-6\.2-sol · xhigh · fast\)/);
+    assert.match(msg, /Codex \(auto→gpt-6\.3-astra · xhigh · fast\)/);
     assert.match(msg, /Q2「生效方式」.*直接用当前参数（仅当前会话）.*调整模型 \/ 思考深度 \/ Fast \/ 触发策略.*设为全局默认/);
     assert.match(msg, /触发策略.*exec.*always/);
     assert.doesNotMatch(msg, /Codex \+ Claude/);
@@ -289,7 +350,7 @@ test("Codex SessionStart and UserPromptSubmit adhere to protocol", () => {
       { hook_event_name: "SessionStart", cwd: dir },
       { env, updateTitle: false }
     );
-    assert.match(sessionBanner, /⚡ Router: Claude · opus-5-5 · high/);
+    assert.match(sessionBanner, /⚡ Router: Claude · auto→opus-5-6 · high/);
 
     const routed = runHook(
       "codex",
@@ -310,6 +371,7 @@ test("Claude hook injects the real session_id for /route and executes direct com
     assert.match(picker, /第 1 次 AskUserQuestion 只放 2 张卡/);
     assert.match(picker, /multiSelect: true/);
     assert.match(picker, /--session cl-1/);
+    assert.match(picker, /gpt-6\.3-astra/);
     assert.match(picker, /gpt-6\.2-astra/);
 
     const pickAlias = handleClaudeHook({ prompt: "/agent-router:route pick", session_id: "cl-1", cwd: dir }, { env });
@@ -328,7 +390,7 @@ test("Claude hook injects the real session_id for /route and executes direct com
       { prompt: "/route set codex --fast on", session_id: "cl-1", cwd: dir },
       { env }
     );
-    assert.match(setFast, /Codex 参数 → `gpt-6\.2-sol · xhigh · fast`/);
+    assert.match(setFast, /Codex 参数 → `auto→gpt-6\.3-astra · xhigh · fast`/);
     assert.deepEqual(loadState({ env }).conversations["cl-1"].codex, { fast: true });
 
     const off = handleClaudeHook({ prompt: "/route off", session_id: "cl-1", cwd: dir }, { env });

@@ -4,6 +4,15 @@
 // host hooks (`/agent-router:route codex --global`), so both accept exactly the
 // same flags, reject the same mistakes, and write state the same way.
 import {
+  AUTO_MODEL,
+  discoverCatalog,
+  getAllowedEfforts,
+  getEffortOptions,
+  getSelectableModels,
+  isAutoModel,
+  resolveTargetModel,
+} from "./catalog.mjs";
+import {
   DEFAULT_POLICY,
   EFFORT_OPTIONS,
   VALID_MODES,
@@ -249,7 +258,7 @@ function extraFlagNames(extraSpec) {
 //   { kind: "set", target, patch, scope, sessionId }
 //
 // scope is "session" | "global" | "workspace" | null (null = caller default).
-export function parseRouteArgs(tokens, { extraSpec = {} } = {}) {
+export function parseRouteArgs(tokens, { extraSpec = {}, env = process.env, catalog = null } = {}) {
   const { positionals, flags } = parseArgv(tokens, { ...ROUTE_FLAG_SPEC, ...extraSpec }, {
     shortAliases: SHORT_ALIASES,
   });
@@ -328,7 +337,11 @@ export function parseRouteArgs(tokens, { extraSpec = {} } = {}) {
     const other = target === "codex" ? "claude" : "codex";
     rejectFlags(flags, FIELDS.map((f) => `${other}-${f}`), `set ${target}`);
     const policy = extractPolicyFlag(flags);
-    const patch = normalizeProviderPatch(target, mergeNoConflict(target, singlePatch(flags), prefixedPatch(flags, target)));
+    const patch = normalizeProviderPatch(
+      target,
+      mergeNoConflict(target, singlePatch(flags), prefixedPatch(flags, target)),
+      { env, catalog }
+    );
     if (Object.keys(patch).length === 0 && policy === undefined) {
       throw usageError("没有要修改的参数：至少给出 --model、--effort、--fast、--exec 或 --always 之一。");
     }
@@ -363,8 +376,8 @@ export function parseRouteArgs(tokens, { extraSpec = {} } = {}) {
     }
   }
   const policy = extractPolicyFlag(flags);
-  codex = normalizeProviderPatch("codex", codex);
-  claude = normalizeProviderPatch("claude", claude);
+  codex = normalizeProviderPatch("codex", codex, { env, catalog });
+  claude = normalizeProviderPatch("claude", claude, { env, catalog });
   if (scope === "workspace" && (Object.keys(codex).length > 0 || Object.keys(claude).length > 0 || policy !== undefined)) {
     throw usageError("--workspace 只覆盖当前目录的模式，不能同时调参或改策略；请按会话或全局设置。");
   }
@@ -373,11 +386,11 @@ export function parseRouteArgs(tokens, { extraSpec = {} } = {}) {
 
 // Parse a host-typed `/route ...` line. Returns null if it is not a route
 // command, and { kind: "error", message } when it is malformed.
-export function parseRouteCommand(input) {
+export function parseRouteCommand(input, { env = process.env, catalog = null } = {}) {
   if (!isControlCommand(input)) return null;
   try {
     const tokens = tokenizeArgs(input.trim());
-    return parseRouteArgs(tokens.slice(1));
+    return parseRouteArgs(tokens.slice(1), { env, catalog });
   } catch (err) {
     return { kind: "error", message: err.message };
   }
@@ -387,8 +400,13 @@ export function parseRouteCommand(input) {
 // Descriptions
 // ---------------------------------------------------------------------------
 
-export function fullBadge(cfg) {
-  return `${cfg.model} · ${cfg.effort}${cfg.fast ? " · fast" : ""}`;
+export function fullBadge(cfg, { target = null, catalog = null } = {}) {
+  let modelLabel = cfg.model;
+  if (target && catalog) {
+    const info = resolveTargetModel(target, cfg.model, catalog);
+    modelLabel = info.isAuto ? (info.resolved ? `auto→${info.resolved}` : "auto") : info.configured;
+  }
+  return `${modelLabel} · ${cfg.effort}${cfg.fast ? " · fast" : ""}`;
 }
 
 function codeFn(markdown) {
@@ -399,14 +417,14 @@ function policyTag(policy) {
   return (policy || DEFAULT_POLICY) === "always" ? "always" : "exec";
 }
 
-export function describeRoute({ mode, policy, codex, claude }, { markdown = true } = {}) {
+export function describeRoute({ mode, policy, codex, claude }, { markdown = true, catalog = null } = {}) {
   const code = codeFn(markdown);
   const b = markdown ? (s) => `**${s}**` : (s) => s;
   const p = policy ? ` [${policyTag(policy)}]` : "";
-  if (mode === "codex") return `${b("Codex")} (${code(fullBadge(codex))})${p}`;
-  if (mode === "claude") return `${b("Claude")} (${code(fullBadge(claude))})${p}`;
+  if (mode === "codex") return `${b("Codex")} (${code(fullBadge(codex, { target: "codex", catalog }))})${p}`;
+  if (mode === "claude") return `${b("Claude")} (${code(fullBadge(claude, { target: "claude", catalog }))})${p}`;
   if (mode === "codex+claude") {
-    return `${b("Codex + Claude")} (Codex ${code(fullBadge(codex))} + Claude ${code(fullBadge(claude))})${p}`;
+    return `${b("Codex + Claude")} (Codex ${code(fullBadge(codex, { target: "codex", catalog }))} + Claude ${code(fullBadge(claude, { target: "claude", catalog }))})${p}`;
   }
   return `${b("OFF")}（原生主模型）`;
 }
@@ -429,26 +447,30 @@ function workspaceInheritHint(surface) {
 
 // After a write to a broader layer, say if a narrower layer still wins for the
 // caller, and how to drop it.
-function shadowNote(state, { surface, sessionId, cwd, writtenScope, markdown }) {
+function shadowNote(state, { surface, sessionId, cwd, writtenScope, markdown, catalog = null }) {
   const sid = normalizeSessionKey(sessionId);
   if (writtenScope !== "session" && sid && getSessionOverride(state, sid)) {
     const eff = resolveEffectiveConfig(state, { sessionId: sid, cwd });
     const hint = markdown ? `\`${inheritHint(surface, sid)}\`` : inheritHint(surface, sid);
-    return `｜当前会话仍覆盖为 ${describeRoute(eff, { markdown })}（运行 ${hint} 恢复跟随全局）`;
+    return `｜当前会话仍覆盖为 ${describeRoute(eff, { markdown, catalog })}（运行 ${hint} 恢复跟随全局）`;
   }
   if (writtenScope === "global" && getWorkspaceOverride(state, cwd)) {
     const eff = resolveEffectiveConfig(state, { sessionId: sid, cwd });
     const hint = markdown ? `\`${workspaceInheritHint(surface)}\`` : workspaceInheritHint(surface);
-    return `｜当前目录仍覆盖为 ${describeRoute(eff, { markdown })}（运行 ${hint} 恢复跟随全局）`;
+    return `｜当前目录仍覆盖为 ${describeRoute(eff, { markdown, catalog })}（运行 ${hint} 恢复跟随全局）`;
   }
   return "";
 }
 
-export function formatStatusReport(state, { sessionId = null, cwd = process.cwd(), markdown = true } = {}) {
+export function formatStatusReport(
+  state,
+  { sessionId = null, cwd = process.cwd(), markdown = true, env = process.env, catalog = null } = {}
+) {
+  const live = catalog || discoverCatalog({ env });
   const sid = normalizeSessionKey(sessionId);
   const eff = resolveEffectiveConfig(state, { sessionId: sid, cwd });
   const who = sid ? "当前会话" : "当前目录";
-  return `ℹ ${who} → ${describeRoute(eff, { markdown })}（${SOURCE_LABEL[eff.scope]}）｜全局默认 → ${describeGlobal(state, { markdown })}`;
+  return `ℹ ${who} → ${describeRoute(eff, { markdown, catalog: live })}（${SOURCE_LABEL[eff.scope]}）｜全局默认 → ${describeGlobal(state, { markdown, catalog: live })}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -501,12 +523,13 @@ function scopeLabel(scope, { sessionId, cwd, markdown }) {
 // Throws on invalid input; nothing is written in that case.
 export function executeRouteCommand(
   cmd,
-  { surface = "cli", hostSessionId = null, cwd = process.cwd(), env = process.env, markdown = surface !== "cli" } = {}
+  { surface = "cli", hostSessionId = null, cwd = process.cwd(), env = process.env, markdown = surface !== "cli", catalog = null } = {}
 ) {
   if (!cmd || cmd.kind === "error") throw new Error(cmd?.message || "Invalid route command.");
   if (cmd.kind === "help" || cmd.kind === "pick") {
     throw new Error(`"${cmd.kind}" is interactive and is handled by the host hook or the TUI.`);
   }
+  const live = catalog || discoverCatalog({ env });
   // The conversation whose view we report (may differ from the write target,
   // e.g. `--global` typed inside a conversation).
   const viewerSid =
@@ -514,8 +537,8 @@ export function executeRouteCommand(
     normalizeSessionKey(surface === "cli" ? env?.AGENT_ROUTER_SESSION_ID : hostSessionId);
 
   if (cmd.kind === "status") {
-    const state = loadState({ env });
-    return { state, text: formatStatusReport(state, { sessionId: viewerSid, cwd, markdown }) };
+    const state = loadState({ env, catalog: live });
+    return { state, text: formatStatusReport(state, { sessionId: viewerSid, cwd, markdown, env, catalog: live }) };
   }
 
   const { scope, sessionId } = resolveTargetScope(cmd, { surface, hostSessionId, env });
@@ -531,29 +554,29 @@ export function executeRouteCommand(
 
   if (cmd.kind === "inherit") {
     if (scope === "session") {
-      const before = loadState({ env, createIfMissing: false });
+      const before = loadState({ env, createIfMissing: false, catalog: live });
       const had = getSessionOverride(before, sessionId);
       const state = clearSessionRoute(sessionId, { env });
       const eff = resolveEffectiveConfig(state, { sessionId, cwd });
       const src = eff.scope === "workspace" ? "当前目录" : "全局默认";
       const head = had ? `✓ ${label}已取消覆盖，恢复跟随${src}` : `ℹ ${label}本来就没有覆盖，正跟随${src}`;
-      return { state, text: `${head} → ${describeRoute(eff, { markdown })}` };
+      return { state, text: `${head} → ${describeRoute(eff, { markdown, catalog: live })}` };
     }
-    const before = loadState({ env, createIfMissing: false });
+    const before = loadState({ env, createIfMissing: false, catalog: live });
     const had = getWorkspaceOverride(before, cwd);
     const state = clearWorkspaceRoute(cwd, { env });
     const eff = resolveEffectiveConfig(state, { sessionId: null, cwd });
     const head = had ? `✓ ${label}已取消覆盖，恢复跟随全局默认` : `ℹ ${label}本来就没有覆盖，正跟随全局默认`;
-    return { state, text: `${head} → ${describeRoute(eff, { markdown })}` };
+    return { state, text: `${head} → ${describeRoute(eff, { markdown, catalog: live })}` };
   }
 
   if (cmd.kind === "policy") {
-    const state = applyRouteChange({ scope, sessionId, cwd, policy: cmd.policy }, { env });
+    const state = applyRouteChange({ scope, sessionId, cwd, policy: cmd.policy }, { env, catalog: live });
     const desc =
       cmd.policy === "execute"
         ? "execute（仅正式执行时委派，讨论/规划留当前主模型）"
         : "always（每轮无条件委派）";
-    const note = shadowNote(state, { surface, sessionId: viewerSid, cwd, writtenScope: scope, markdown });
+    const note = shadowNote(state, { surface, sessionId: viewerSid, cwd, writtenScope: scope, markdown, catalog: live });
     return { state, text: `✓ ${label} 触发策略 → ${codeFn(markdown)(desc)}${note}` };
   }
 
@@ -562,14 +585,14 @@ export function executeRouteCommand(
       cmd.kind === "use"
         ? { mode: cmd.mode, policy: cmd.policy, codex: cmd.codex, claude: cmd.claude }
         : { policy: cmd.policy, [cmd.target]: cmd.patch };
-    const state = applyRouteChange({ scope, sessionId, cwd, ...change }, { env });
+    const state = applyRouteChange({ scope, sessionId, cwd, ...change }, { env, catalog: live });
 
     let what;
     if (scope === "global") {
-      what = describeGlobal(state, { markdown });
+      what = describeGlobal(state, { markdown, catalog: live });
     } else {
       const eff = resolveEffectiveConfig(state, { sessionId, cwd });
-      what = describeRoute(eff, { markdown });
+      what = describeRoute(eff, { markdown, catalog: live });
     }
     let head;
     if (cmd.kind === "set") {
@@ -577,11 +600,11 @@ export function executeRouteCommand(
       const cfg = effCfg[cmd.target];
       const name = cmd.target === "codex" ? "Codex" : "Claude";
       const pSuffix = cmd.policy ? ` [${policyTag(effCfg.policy)}]` : "";
-      head = `✓ ${label} ${name} 参数 → ${codeFn(markdown)(fullBadge(cfg))}${pSuffix}`;
+      head = `✓ ${label} ${name} 参数 → ${codeFn(markdown)(fullBadge(cfg, { target: cmd.target, catalog: live }))}${pSuffix}`;
     } else {
       head = `✓ ${label} → ${what}`;
     }
-    const note = shadowNote(state, { surface, sessionId: viewerSid, cwd, writtenScope: scope, markdown });
+    const note = shadowNote(state, { surface, sessionId: viewerSid, cwd, writtenScope: scope, markdown, catalog: live });
     return { state, text: `${head}${note}` };
   }
 
@@ -592,16 +615,17 @@ export function executeRouteCommand(
 // Interactive surfaces: zero-model control panel and the single-round picker
 // ---------------------------------------------------------------------------
 
-export function buildControlPanel(state, { sessionId = null, cwd = process.cwd() } = {}) {
+export function buildControlPanel(state, { sessionId = null, cwd = process.cwd(), env = process.env, catalog = null } = {}) {
+  const live = catalog || discoverCatalog({ env });
   const sid = normalizeSessionKey(sessionId);
   const lines = ["**⚡ agent-router 控制面板**", ""];
   if (sid) {
     const eff = resolveEffectiveConfig(state, { sessionId: sid, cwd });
-    lines.push(`- 当前会话：${describeRoute(eff)}（${SOURCE_LABEL[eff.scope]}）`);
+    lines.push(`- 当前会话：${describeRoute(eff, { catalog: live })}（${SOURCE_LABEL[eff.scope]}）`);
   } else {
     lines.push("- 当前会话：未获取到会话 ID（带参命令需加 `--global` 或 `--workspace`）");
   }
-  lines.push(`- 全局默认：${describeGlobal(state)}`);
+  lines.push(`- 全局默认：${describeGlobal(state, { catalog: live })}`);
   lines.push("");
   lines.push("快捷命令（复制即用，Hook 内直接执行，不调用模型）：");
   for (const c of ["codex", "claude", "codex+claude", "off", "inherit", "set codex --fast on"]) {
@@ -614,14 +638,12 @@ export function buildControlPanel(state, { sessionId = null, cwd = process.cwd()
   return lines.join("\n");
 }
 
-function presetLabels(target, cfg, catalog) {
-  const out = [];
-  out.push(fullBadge({ ...cfg, fast: !cfg.fast }));
-  const models = (catalog?.[`${target}Models`] || []).filter((m) => m !== cfg.model);
-  for (const m of models.slice(0, 2)) {
-    out.push(fullBadge({ ...cfg, model: m }));
+function formatPickerModelOption(target, model, catalog) {
+  if (isAutoModel(model)) {
+    const resolved = catalog?.[target]?.defaultModel;
+    return resolved ? `auto (跟随上游最新: ${resolved})` : "auto (跟随上游最新)";
   }
-  return out;
+  return model;
 }
 
 function formatShellArg(value) {
@@ -631,9 +653,14 @@ function formatShellArg(value) {
 }
 
 // Option 2 interactive picker instruction for bare /route (and /route pick).
-// Everything in it (conversation id, current values, catalog) comes from live
-// state right now so the model never reads files or invents placeholders.
-export function buildPickInstruction(state, { sessionId, cwd = process.cwd(), host = "agy" } = {}) {
+// Everything in it (conversation id, current values, live catalog) comes from
+// live state + local CLI caches right now so the model never reads files or
+// invents placeholders.
+export function buildPickInstruction(
+  state,
+  { sessionId, cwd = process.cwd(), host = "agy", env = process.env, catalog = null } = {}
+) {
+  const live = catalog || discoverCatalog({ env });
   const sid = normalizeSessionKey(sessionId);
   if (!sid) throw missingSessionError("route");
   const sidArg = formatShellArg(sid);
@@ -644,7 +671,7 @@ export function buildPickInstruction(state, { sessionId, cwd = process.cwd(), ho
       state.conversations?.[sid]?.codex ||
       state.conversations?.[sid]?.claude
   );
-  const md = { markdown: false };
+  const md = { markdown: false, catalog: live };
   const tool = host === "claude" ? "AskUserQuestion" : "ask_question";
   const multi = host === "claude" ? "multiSelect: true" : "is_multi_select: true";
   const single = host === "claude" ? "multiSelect: false" : "is_multi_select: false";
@@ -660,8 +687,17 @@ export function buildPickInstruction(state, { sessionId, cwd = process.cwd(), ho
     q2Options.push(q("恢复跟随全局 (inherit)"));
   }
 
-  const codexModels = state.catalog.codexModels.join(" / ");
-  const claudeModels = state.catalog.claudeModels.join(" / ");
+  const codexList = getSelectableModels("codex", state, live).map((m) =>
+    formatPickerModelOption("codex", m, live)
+  );
+  const claudeList = getSelectableModels("claude", state, live).map((m) =>
+    formatPickerModelOption("claude", m, live)
+  );
+  const codexCurrentModel = formatPickerModelOption("codex", eff.codex.model, live);
+  const claudeCurrentModel = formatPickerModelOption("claude", eff.claude.model, live);
+  const codexEfforts = getAllowedEfforts("codex", live);
+  const claudeEfforts = getAllowedEfforts("claude", live);
+
   const policyOpts =
     eff.policy === "always"
       ? `${q("(Recommended) always（每轮全部委派）")}、${q("exec（讨论/规划留本端，仅正式执行时委派）")}`
@@ -671,7 +707,7 @@ export function buildPickInstruction(state, { sessionId, cwd = process.cwd(), ho
     `[agent-router picker] 当前会话 ID：${sid}｜当前会话生效：${describeRoute(eff, md)}（${SOURCE_LABEL[eff.scope]}）｜全局默认：${describeGlobal(state, md)}`,
     `严格按方式 2 执行（不要读文件、不要 ls、不要查 --help）：`,
     `第 1 次 ${tool} 只放 2 张卡：`,
-    `- Q1「启用哪些目标端？」(${multi})：${q(`Codex (${fullBadge(eff.codex)})`)}、${q(`Claude (${fullBadge(eff.claude)})`)}、${q("Off (关闭路由)")}。禁止写死组合项。`,
+    `- Q1「启用哪些目标端？」(${multi})：${q(`Codex (${fullBadge(eff.codex, { target: "codex", catalog: live })})`)}、${q(`Claude (${fullBadge(eff.claude, { target: "claude", catalog: live })})`)}、${q("Off (关闭路由)")}。禁止写死组合项。`,
     `- Q2「生效方式」(${single})：${q2Options.join("、")}。`,
     `第 1 次作答后：`,
     `- 选「恢复跟随全局」→ 直接运行 \`agent-router inherit --session ${sidArg}\` 并结束。`,
@@ -680,8 +716,8 @@ export function buildPickInstruction(state, { sessionId, cwd = process.cwd(), ho
     `- 若 Q2 选「设为全局默认」→ 不再弹第 2 次，直接运行 \`AGENT_ROUTER_SESSION_ID=${sidArg} agent-router use <mode> --global\`（${runNote}）并一行复述结果结束。`,
     `- 仅当 Q2 选「调整模型 / 思考深度 / Fast / 触发策略」且 mode ≠ off 时，再调用 1 次 ${tool}，只为 Q1 勾选的端出卡，并附带「触发策略」卡：`,
     `  * 触发策略（${single}）：${policyOpts}。`,
-    `  * 勾了 Codex 时含：Codex 模型（当前 ${eff.codex.model} 排第一带 Recommended，候选：${codexModels}，自带 Other）、Codex 思考深度（当前 ${eff.codex.effort} 排第一，候选：${EFFORT_OPTIONS.codex.join(" / ")}）、Codex Fast（当前 ${eff.codex.fast ? "on" : "off"} 排第一，候选：off / on）。`,
-    `  * 勾了 Claude 时含：Claude 模型（当前 ${eff.claude.model} 排第一带 Recommended，候选：${claudeModels}，自带 Other）、Claude 思考深度（当前 ${eff.claude.effort} 排第一，候选：${EFFORT_OPTIONS.claude.join(" / ")}）、Claude Fast（当前 ${eff.claude.fast ? "on" : "off"} 排第一，候选：off / on）。`,
+    `  * 勾了 Codex 时含：Codex 模型（当前 ${codexCurrentModel} 排第一带 Recommended，候选：${codexList.join(" / ")}，自带 Other；选 auto 时传 \`--codex-model auto\`）、Codex 思考深度（当前 ${eff.codex.effort} 排第一，候选：${codexEfforts.join(" / ")}）、Codex Fast（当前 ${eff.codex.fast ? "on" : "off"} 排第一，候选：off / on）。`,
+    `  * 勾了 Claude 时含：Claude 模型（当前 ${claudeCurrentModel} 排第一带 Recommended，候选：${claudeList.join(" / ")}，自带 Other；选 auto 时传 \`--claude-model auto\`）、Claude 思考深度（当前 ${eff.claude.effort} 排第一，候选：${claudeEfforts.join(" / ")}）、Claude Fast（当前 ${eff.claude.fast ? "on" : "off"} 排第一，候选：off / on）。`,
     `  * 作答后只运行 1 条命令：\`agent-router use <mode> --session ${sidArg}\`，且仅追加相对当前值发生变化的字段（\`--exec\` / \`--always\`、\`--codex-model/--codex-effort/--codex-fast\`、\`--claude-model/--claude-effort/--claude-fast\`，未改字段不要传），最后一行复述输出结束。`,
   ].join("\n");
 }

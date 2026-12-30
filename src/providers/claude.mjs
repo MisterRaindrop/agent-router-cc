@@ -1,3 +1,5 @@
+import { isAutoModel } from "../catalog.mjs";
+
 export function buildClaudeArgs({
   prompt,
   config,
@@ -5,7 +7,11 @@ export function buildClaudeArgs({
   sessionId = null,
   newSession = false,
 }) {
-  const args = ["-p", "--output-format", "json", "--model", config.model];
+  const args = ["-p", "--output-format", "json"];
+  const model = config.model && !isAutoModel(config.model) ? String(config.model).trim() : null;
+  if (model) {
+    args.push("--model", model);
+  }
 
   if (config.effort) {
     args.push("--effort", config.effort);

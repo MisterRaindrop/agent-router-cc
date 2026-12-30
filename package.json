@@ -1,6 +1,6 @@
 {
   "name": "agent-router-cc",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Ultra-thin multi-client default router for AGY, Claude Code, and Codex CLI: shared state, live statusLine, two-level interactive TUI, one-sentence Hook injection, and local CLI delegation.",
   "type": "module",
   "bin": {

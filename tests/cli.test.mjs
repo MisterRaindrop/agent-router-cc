@@ -11,9 +11,17 @@ const BIN = fileURLToPath(new URL("../bin/agent-router.mjs", import.meta.url));
 
 function makeEnv() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-router-cli-"));
-  const env = { ...process.env, AGENT_ROUTER_HOME: dir, NO_COLOR: "1" };
+  const env = {
+    ...process.env,
+    HOME: dir,
+    AGENT_ROUTER_HOME: dir,
+    AGENT_ROUTER_NO_AUTO_UPDATE: "1",
+    NO_COLOR: "1",
+  };
   delete env.AGENT_ROUTER_SESSION_ID;
   delete env.AGENT_ROUTER_DEPTH;
+  delete env.CODEX_HOME;
+  delete env.CLAUDE_CONFIG_DIR;
   return { dir, env };
 }
 
@@ -125,7 +133,7 @@ test("CLI rejects unknown flags and conflicting scopes without writing", async (
     const ambiguous = await runCli(["use", "codex+claude", "--fast", "on"], { env });
     assert.equal(ambiguous.code, 1);
 
-    const halfBad = await runCli(["use", "codex", "--codex-model", "gpt-z", "--claude-effort", "xhigh"], { env });
+    const halfBad = await runCli(["use", "codex", "--codex-model", "gpt-z", "--claude-effort", "bogus"], { env });
     assert.equal(halfBad.code, 1);
     assert.match(halfBad.stderr, /Invalid effort/);
 
@@ -187,6 +195,38 @@ test("status --statusline does not hang on an idle stdin pipe and handles empty 
       input: JSON.stringify({ session_id: "sl-1", cwd: dir }),
     });
     assert.match(piped.stdout, /Router: Codex/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("CLI sync and update --auto/--interval manage live catalogs and auto-update settings", async () => {
+  const { dir, env } = makeEnv();
+  try {
+    fs.mkdirSync(path.join(dir, ".codex"), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, ".codex", "models_cache.json"),
+      JSON.stringify({
+        fetched_at: "2026-12-30T06:00:00Z",
+        models: [
+          { slug: "gpt-6.3-astra", visibility: "list", priority: 1, supported_reasoning_levels: [{ effort: "ultra" }] },
+        ],
+      })
+    );
+
+    const syncRes = await runCli(["sync", "--no-probe"], { env });
+    assert.equal(syncRes.code, 0, syncRes.stderr);
+    assert.match(syncRes.stdout, /gpt-6\.3-astra/);
+
+    const disableRes = await runCli(["update", "--auto", "off", "--interval", "12"], { env });
+    assert.equal(disableRes.code, 0, disableRes.stderr);
+    assert.match(disableRes.stdout, /关闭.*12 小时/);
+    const st = loadState({ env });
+    assert.deepEqual(st.autoUpdate, { enabled: false, intervalHours: 12 });
+
+    const verRes = await runCli(["--version"], { env });
+    assert.equal(verRes.code, 0);
+    assert.equal(verRes.stdout.trim(), "2.1.0");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

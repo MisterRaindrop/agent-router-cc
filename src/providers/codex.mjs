@@ -1,4 +1,6 @@
 import { spawn } from "node:child_process";
+import { isAutoModel } from "../catalog.mjs";
+import { VERSION } from "../version.mjs";
 
 export function buildCodexArgs({
   prompt,
@@ -8,13 +10,19 @@ export function buildCodexArgs({
   sessionId = null,
   newSession = false,
 }) {
-  const model = config.model;
+  const model = config.model && !isAutoModel(config.model) ? String(config.model).trim() : null;
   const effort = config.effort;
   const fast = Boolean(config.fast);
   const sandbox = providerConfig.sandbox || "workspace-write";
   const extraArgs = Array.isArray(providerConfig.extraArgs) ? providerConfig.extraArgs : [];
 
-  const commonFlags = ["--json", "-m", model, "-c", `model_reasoning_effort=${effort}`];
+  const commonFlags = ["--json"];
+  if (model) {
+    commonFlags.push("-m", model);
+  }
+  if (effort) {
+    commonFlags.push("-c", `model_reasoning_effort=${effort}`);
+  }
   if (fast) {
     commonFlags.push("-c", 'service_tier="fast"');
   }
@@ -348,13 +356,15 @@ export function runCodexAppServer({
     (async () => {
       try {
         await sendRequest("initialize", {
-          clientInfo: { name: "agent-router", version: "2.0.0" },
+          clientInfo: { name: "agent-router", version: VERSION },
         });
         sendNotification("initialized", {});
 
+        const resolvedModel =
+          config.model && !isAutoModel(config.model) ? String(config.model).trim() : null;
         const threadParams = {
           cwd,
-          model: config.model,
+          ...(resolvedModel ? { model: resolvedModel } : {}),
           sandbox,
           approvalPolicy: "never",
           ...(serviceTier ? { serviceTier } : {}),
@@ -375,8 +385,8 @@ export function runCodexAppServer({
         const turnRes = await sendRequest("turn/start", {
           threadId,
           cwd,
-          model: config.model,
-          effort: config.effort,
+          ...(resolvedModel ? { model: resolvedModel } : {}),
+          ...(config.effort ? { effort: config.effort } : {}),
           approvalPolicy: "never",
           input: [{ type: "text", text: String(prompt) }],
         });

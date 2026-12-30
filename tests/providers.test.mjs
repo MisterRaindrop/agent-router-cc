@@ -323,6 +323,60 @@ test("two conversations in the same directory inheriting global mode keep separa
   }
 });
 
+test("codex app-server resolves auto to live upstream flagship from models_cache.json and omits model when no cache exists", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-router-prov-auto-"));
+  const env = { ...process.env, HOME: dir, AGENT_ROUTER_HOME: dir, AGENT_ROUTER_NO_AUTO_UPDATE: "1" };
+  delete env.CODEX_HOME;
+  delete env.CLAUDE_CONFIG_DIR;
+  const calls = [];
+  try {
+    // Without local cache, auto omits model so Codex CLI picks its own default
+    const rFallback = await runProvider("codex", "hi", {
+      cwd: dir,
+      env,
+      spawnImpl: makeFakeAppServerSpawn({ threadId: "thr_fb", text: "ok", capture: calls }),
+    });
+    assert.equal(rFallback.configuredModel, "auto");
+    assert.equal(rFallback.model, null);
+    assert.equal("model" in calls[0].rpcLog.find((m) => m.method === "thread/start").params, false);
+
+    // Once Codex updates ~/.codex/models_cache.json, auto immediately uses the live flagship
+    fs.mkdirSync(path.join(dir, ".codex"), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, ".codex", "models_cache.json"),
+      JSON.stringify({
+        fetched_at: "2026-12-30T06:00:00Z",
+        models: [
+          { slug: "gpt-6.3-astra", visibility: "list", priority: 1, supported_reasoning_levels: [{ effort: "xhigh" }] },
+        ],
+      })
+    );
+    const rLive = await runProvider("codex", "hi live", {
+      cwd: dir,
+      env,
+      newSession: true,
+      spawnImpl: makeFakeAppServerSpawn({ threadId: "thr_live2", text: "ok live", capture: calls }),
+    });
+    assert.equal(rLive.configuredModel, "auto");
+    assert.equal(rLive.model, "gpt-6.3-astra");
+    assert.equal(calls[1].rpcLog.find((m) => m.method === "thread/start").params.model, "gpt-6.3-astra");
+    assert.equal(calls[1].rpcLog.find((m) => m.method === "turn/start").params.model, "gpt-6.3-astra");
+
+    // Claude auto falls back to rolling `opus` alias when no local catalog exists
+    const claudeCalls = [];
+    const rClaude = await runProvider("claude", "review", {
+      cwd: dir,
+      env,
+      spawnImpl: makeFakeSpawn({ stdout: JSON.stringify({ session_id: "c1", result: "LGTM" }), capture: claudeCalls }),
+    });
+    assert.equal(rClaude.model, "opus");
+    assert.ok(claudeCalls[0].args.includes("--model"));
+    assert.equal(claudeCalls[0].args[claudeCalls[0].args.indexOf("--model") + 1], "opus");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("legacy codex exec transport still works when explicitly configured", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-router-prov-exec-"));
   const env = { ...process.env, AGENT_ROUTER_HOME: dir };

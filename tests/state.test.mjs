@@ -27,27 +27,68 @@ const STATE_MODULE = fileURLToPath(new URL("../src/state.mjs", import.meta.url))
 
 function makeEnv() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-router-state-"));
-  return { dir, env: { ...process.env, AGENT_ROUTER_HOME: dir } };
+  const env = { ...process.env, HOME: dir, AGENT_ROUTER_HOME: dir, AGENT_ROUTER_NO_AUTO_UPDATE: "1" };
+  delete env.CODEX_HOME;
+  delete env.CLAUDE_CONFIG_DIR;
+  return { dir, env };
 }
 
-test("initializes default state with exact v2 defaults", () => {
+test("initializes default state with exact v2.1 auto defaults", () => {
   const { dir, env } = makeEnv();
   try {
     const state = loadState({ env });
     assert.equal(state.version, 2);
+    assert.equal(state.schemaRevision, 2);
     assert.equal(state.mode, "off");
     assert.equal(state.scope, "global");
     assert.deepEqual(state.codex, {
-      model: "gpt-6.2-sol",
+      model: "auto",
       effort: "xhigh",
       fast: false,
     });
     assert.deepEqual(state.claude, {
-      model: "claude-opus-5-5",
+      model: "auto",
       effort: "high",
       fast: false,
     });
+    assert.deepEqual(state.autoUpdate, { enabled: true, intervalHours: 6 });
+    assert.equal(state.catalog.codexModels[0], "auto");
+    assert.equal(state.catalog.claudeModels[0], "auto");
     assert.equal(fs.existsSync(getStatePath(env)), true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("migrates legacy v2.0.0 hardcoded defaults to auto while preserving custom models and explicit v2.1 pins", () => {
+  const { dir, env } = makeEnv();
+  try {
+    fs.writeFileSync(
+      getStatePath(env),
+      JSON.stringify({
+        version: 2,
+        mode: "codex",
+        codex: { model: "gpt-6.2-sol", effort: "xhigh", fast: false },
+        claude: { model: "claude-opus-5-5", effort: "high", fast: false },
+        catalog: {
+          codexModels: ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "my-custom-codex"],
+          claudeModels: ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1", "my-custom-claude"],
+        },
+      })
+    );
+
+    const migrated = loadState({ env });
+    assert.equal(migrated.codex.model, "auto");
+    assert.equal(migrated.claude.model, "auto");
+    assert.deepEqual(migrated.customModels.codex, ["my-custom-codex"]);
+    assert.deepEqual(migrated.customModels.claude, ["my-custom-claude"]);
+    assert.ok(migrated.catalog.codexModels.includes("my-custom-codex"));
+    assert.ok(migrated.catalog.claudeModels.includes("my-custom-claude"));
+
+    // Once saved at schemaRevision 2, explicitly pinning gpt-6.2-sol is honored
+    const pinned = setProviderConfig("codex", { model: "gpt-6.2-sol" }, { env });
+    assert.equal(pinned.codex.model, "gpt-6.2-sol");
+    assert.equal(loadState({ env }).codex.model, "gpt-6.2-sol");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -94,21 +135,24 @@ test("supports global vs workspace mode override and session persistence", () =>
   }
 });
 
-test("updates provider config and adds custom models to catalog", () => {
+test("updates provider config, accepts upstream effort tiers, and adds custom models to catalog", () => {
   const { dir, env } = makeEnv();
   try {
     const next = setProviderConfig(
       "codex",
-      { model: "gpt-6.3-custom", effort: "high", fast: true },
+      { model: "gpt-6.3-custom", effort: "persistent", fast: true },
       { env }
     );
     assert.equal(next.codex.model, "gpt-6.3-custom");
-    assert.equal(next.codex.effort, "high");
+    assert.equal(next.codex.effort, "persistent");
     assert.equal(next.codex.fast, true);
     assert.ok(next.catalog.codexModels.includes("gpt-6.3-custom"));
 
-    assert.throws(() => setProviderConfig("codex", { effort: "max" }, { env }));
-    assert.throws(() => setProviderConfig("claude", { effort: "xhigh" }, { env }));
+    const claudeNext = setProviderConfig("claude", { effort: "xhigh" }, { env });
+    assert.equal(claudeNext.claude.effort, "xhigh");
+
+    assert.throws(() => setProviderConfig("codex", { effort: "bogus" }, { env }));
+    assert.throws(() => setProviderConfig("claude", { effort: "bogus" }, { env }));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -277,7 +321,7 @@ test("applyRouteChange validates everything first: an invalid second field write
     assert.throws(
       () =>
         applyRouteChange(
-          { scope: "global", mode: "codex+claude", codex: { model: "gpt-x" }, claude: { effort: "xhigh" } },
+          { scope: "global", mode: "codex+claude", codex: { model: "gpt-x" }, claude: { effort: "bogus" } },
           { env }
         ),
       /Invalid effort/
